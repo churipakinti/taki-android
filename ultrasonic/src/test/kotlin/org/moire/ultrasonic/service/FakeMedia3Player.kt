@@ -89,17 +89,32 @@ internal class FakeMedia3Player(
         index: Int,
         mediaItems: MutableList<MediaItem>
     ): ListenableFuture<*> {
+        // Like a real player: items inserted at or before the current one push it down, so the
+        // same item stays current.
+        if (items.isNotEmpty() && index <= currentIndex) currentIndex += mediaItems.size
         items.addAll(index, mediaItems)
         return Futures.immediateVoidFuture()
     }
 
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int): ListenableFuture<*> {
+        val current = currentIndex
         items.subList(fromIndex, toIndex).clear()
-        if (items.isEmpty()) {
-            currentIndex = 0
-            positionMs = 0L
-        } else {
-            currentIndex = currentIndex.coerceIn(0, items.lastIndex)
+        when {
+            items.isEmpty() -> {
+                currentIndex = 0
+                positionMs = 0L
+            }
+
+            // Removed before the current item: it moves up and keeps playing where it was.
+            toIndex <= current -> currentIndex = current - (toIndex - fromIndex)
+
+            // The current item itself was removed: the next surviving item starts from zero.
+            fromIndex <= current -> {
+                currentIndex = fromIndex.coerceIn(0, items.lastIndex)
+                positionMs = 0L
+            }
+
+            else -> currentIndex = current.coerceIn(0, items.lastIndex)
         }
         return Futures.immediateVoidFuture()
     }

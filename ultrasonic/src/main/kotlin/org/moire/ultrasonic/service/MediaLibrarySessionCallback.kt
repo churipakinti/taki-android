@@ -48,7 +48,6 @@ import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import org.moire.ultrasonic.R
@@ -1709,18 +1708,13 @@ class MediaLibrarySessionCallback :
         player.removeMediaItems(player.currentMediaItemIndex + 1, player.mediaItemCount)
         player.removeMediaItems(0, player.currentMediaItemIndex)
 
-        // A single unchunked addMediaItems() here would reintroduce, via the Shuffle button
-        // on a very large queue, the exact main-thread ANR that MediaPlayerManager.
-        // addToPlaylistLocked() already fixed for the "add tracks" path. Mirror the same
-        // chunked+yielded pattern, and suppress the per-chunk timeline publish the same way
-        // for the same reason
-        // (see MediaPlayerManager.withTimelinePublishSuppressed).
+        // One mutation for the whole reshuffled remainder: every timeline change republishes the
+        // complete queue to the platform session, so adding in chunks multiplied that cost (see
+        // MAX_QUEUE_SIZE in MediaPlayerManager). The manager's own per-change timeline walk is
+        // suppressed the same way as for its queue updates.
         mainScope.launch {
             mediaPlayerManager.withTimelinePublishSuppressed {
-                for (chunk in mediaItemsToShuffle.shuffled().chunked(ADD_MEDIA_ITEMS_CHUNK_SIZE)) {
-                    player.addMediaItems(chunk)
-                    yield()
-                }
+                player.addMediaItems(mediaItemsToShuffle.shuffled())
             }
         }
     }

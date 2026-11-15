@@ -37,7 +37,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.yield
 import org.koin.core.component.KoinComponent
 import org.moire.ultrasonic.R
 import org.moire.ultrasonic.app.UApp
@@ -74,23 +73,25 @@ private const val CONTROLLER_REBUILD_TIMEOUT_MS = 5_000L
 // can't spin us into a tight rebuild/battery-drain loop.
 private const val CONTROLLER_REBUILD_MIN_INTERVAL_MS = 2_000L
 
-// A single addMediaItems() call with a huge list (e.g. a several-hundred-disc box
-// set) can block the main thread long enough to ANR, since Media3 requires
-// MediaController calls on the app's main thread. Adding in chunks and yielding
-// between them lets input dispatch keep up.
-// Internal (not private) because MediaLibrarySessionCallback.shuffleCurrentPlaylist() needs
-// the same protection for its own addMediaItems() call.
-internal const val ADD_MEDIA_ITEMS_CHUNK_SIZE = 200
-
-// Independent of ADD_MEDIA_ITEMS_CHUNK_SIZE above: chunking only protects our own listener
-// from blocking. Media3's MediaSessionLegacyStub still serializes the *entire* Player timeline
-// into one Binder transaction (MediaSessionCompat.setQueue(), for Android Auto/Bluetooth/Wear
-// legacy clients) every time the timeline changes - measured to ANR for 5+ seconds with a
-// 5,517-song queue (single Play All on a large album), with no app code on the blocked stack.
-// There's no known way to chunk or disable that legacy broadcast, so the actual fix is capping
-// how large the queue is allowed to get in the first place. Shares the value already proven
-// safe for PlaybackStateSerializer's session-restore window - see MAX_QUEUE_SIZE usage there.
+// Every timeline change makes Media3's MediaSessionLegacyStub publish the *entire* queue to the
+// platform session (MediaSessionCompat.setQueue(), for Android Auto/Bluetooth/Wear legacy
+// clients). The cost of one publication grows with the queue, so what stalls the main thread is
+// the *number of mutations*: measured on a Pixel 7, removing 499 of 500 tracks one by one blocked
+// it for 7.8 s, the same result as two range removals for 17 ms, and building 5,000 tracks in
+// chunks of 200 took 20 s against 0.4 s in one call
+// (docs/technical/TAKI_QUEUE_SCALABILITY.md).
+//
+// Queue changes are therefore made in as few mutations as possible: one call to build or extend
+// the queue, ranges to remove from it. See addToPlaylistLocked() and planQueueRemoval().
+//
+// The size limit below predates that finding and is kept until the app-level measurements say
+// otherwise. Shared with PlaybackStateSerializer's session-restore window.
 internal const val MAX_QUEUE_SIZE = 100
+
+// A scattered removal (survivors and removed items interleaved) needs one range per run of
+// removed items. Rebuilding the queue around the playing item costs four mutations whatever the
+// pattern, so it is only worth it beyond that many ranges.
+internal const val MAX_RANGE_REMOVALS = 4
 
 // Issue #19: in-place recovery from a transient network error. These are the Media3 IO error
 // codes a Wi-Fi<->mobile handoff or a brief connectivity drop raises once Media3's own load
@@ -506,7 +507,7 @@ class MediaPlayerManager(
 
     /**
      * Runs [block] with the expensive per-chunk timeline publish suppressed, then publishes
-     * once with the final timeline. Use around any loop that calls addMediaItems() in chunks.
+     * once with the final timeline. Use around any queue mutation made from a coroutine.
      */
     internal suspend fun withTimelinePublishSuppressed(block: suspend () -> Unit) {
         isBulkAddInProgress = true
@@ -820,8 +821,8 @@ class MediaPlayerManager(
         isShufflePlayEnabled = state.shufflePlay
 
         // addToPlaylist() only launches the add - it doesn't wait for it to finish, since
-        // addToPlaylistLocked() adds items in chunks with yield() between them to avoid an ANR
-        // on huge queues (see ADD_MEDIA_ITEMS_CHUNK_SIZE). Calling seekTo() right after it used
+        // addToPlaylistLocked() converts the tracks off the main thread first. Calling seekTo()
+        // right after it used
         // to race that coroutine: the controller's timeline was still empty when seekTo() ran,
         // so its empty-timeline guard silently dropped the seek, and playback then defaulted to
         // index 0 once the items actually landed. Restoring a session with more than a handful
@@ -1051,10 +1052,23 @@ class MediaPlayerManager(
 
         val (songs, startIndex) = capQueueSize(songs, startIndex)
 
+        // A queue-replacing request whose start is already known is handed to the player in one
+        // call, items and start position together (see atomicQueueStartIndex() for when that is).
+        val atomicStart = atomicQueueStartIndex(
+            insertionMode = insertionMode,
+            startIndex = startIndex,
+            autoPlay = autoPlay,
+            shuffle = shuffle,
+            jukebox = isJukeboxEnabled,
+            queueSize = songs.size
+        )
+
         var insertAt = 0
 
         when (insertionMode) {
-            InsertionMode.CLEAR -> clear()
+            // The atomic replacement below drops the old queue itself; the only other thing
+            // clear() does for the user is cancel the Sleep Timer.
+            InsertionMode.CLEAR -> if (atomicStart == null) clear() else cancelSleepTimer()
 
             InsertionMode.APPEND -> insertAt = mediaItemCount
 
@@ -1072,15 +1086,13 @@ class MediaPlayerManager(
 
         Timber.w("Adding ${mediaItems.size} media items")
 
-        // See ADD_MEDIA_ITEMS_CHUNK_SIZE: add in chunks and yield between them instead
-        // of a single addMediaItems() call, so a huge queue can't block input dispatch
-        // long enough to ANR.
-        var addedAt = insertAt
+        // One mutation, whatever the size: every timeline change republishes the whole queue to
+        // the platform session, so adding in chunks multiplied that cost by the number of chunks.
         withTimelinePublishSuppressed {
-            for (chunk in mediaItems.chunked(ADD_MEDIA_ITEMS_CHUNK_SIZE)) {
-                controller?.addMediaItems(addedAt, chunk)
-                addedAt += chunk.size
-                yield()
+            if (atomicStart != null) {
+                controller?.setMediaItems(mediaItems, atomicStart, startPositionMs.toLong())
+            } else {
+                controller?.addMediaItems(insertAt, mediaItems)
             }
         }
 
@@ -1104,13 +1116,18 @@ class MediaPlayerManager(
 
         prepare()
 
-        startPlaybackAt(startIndex, startPositionMs, autoPlay)
+        if (atomicStart != null) {
+            // The player is already positioned on the requested item; all that is left is to
+            // start it. (A seek here would only restart the load that has just begun.)
+            controller?.play()
+        } else {
+            startPlaybackAt(startIndex, startPositionMs, autoPlay)
+        }
     }
 
     /**
      * Caps [songs] to [MAX_QUEUE_SIZE], windowed around [startIndex] (or from the start if
-     * null), adjusting [startIndex] to its new position. See MAX_QUEUE_SIZE for why - this is
-     * what actually prevents the Media3 legacy-queue-broadcast ANR, not the chunking above.
+     * null), adjusting [startIndex] to its new position. See MAX_QUEUE_SIZE.
      * No-op (and silent) when [songs] already fits.
      */
     private fun capQueueSize(songs: List<Track>, startIndex: Int?): Pair<List<Track>, Int?> {
@@ -1314,18 +1331,54 @@ class MediaPlayerManager(
             },
             currentIndex = currentMediaItemIndex
         )
-        if (toRemove.isEmpty()) return
+        val plan = planQueueRemoval(
+            ascendingIndices = toRemove,
+            queueSize = list.size,
+            currentIndex = currentMediaItemIndex,
+            shuffleEnabled = isShufflePlayEnabled,
+            supportsRangeMutations = !isJukeboxEnabled
+        )
+        if (plan is QueueRemovalPlan.None) return
 
-        var removed = 0
-        // Without suppression, removing each item one by one from a large queue (e.g. a
-        // several-thousand-song album, mostly not downloaded) fires onTimelineChanged once per
-        // removal, each doing a full timeline walk - the exact same O(n^2) freeze as
-        // withTimelinePublishSuppressed fixes for adding, except here it ran under this method's
-        // own lock and produced a real ANR.
-        withTimelinePublishSuppressedSync {
-            for (index in toRemove) {
-                removeFromPlaylist(index - removed)
-                removed++
+        // The listener's own timeline walk is suppressed for the whole batch and done once at the
+        // end (see withTimelinePublishSuppressed).
+        withTimelinePublishSuppressedSync { applyQueueRemoval(plan, list) }
+    }
+
+    private fun applyQueueRemoval(plan: QueueRemovalPlan, queue: List<MediaItem>) {
+        val c = controller ?: return
+        when (plan) {
+            is QueueRemovalPlan.None -> Unit
+
+            is QueueRemovalPlan.Ranges -> {
+                Timber.i("Removing %d queue ranges", plan.ranges.size)
+                // Back to front, so the indices of the ranges still to go stay valid.
+                for (range in plan.ranges.asReversed()) {
+                    c.removeMediaItems(range.first, range.last + 1)
+                }
+            }
+
+            is QueueRemovalPlan.RebuildAroundCurrent -> {
+                Timber.i(
+                    "Rebuilding the queue around the current item (%d kept before, %d after)",
+                    plan.keepBefore.size,
+                    plan.keepAfter.size
+                )
+                val before = plan.keepBefore.map { queue[it] }
+                val after = plan.keepAfter.map { queue[it] }
+                // The current item is never touched, so its source, buffer and position survive.
+                c.removeMediaItems(plan.current + 1, queue.size)
+                c.removeMediaItems(0, plan.current)
+                if (before.isNotEmpty()) c.addMediaItems(0, before)
+                if (after.isNotEmpty()) c.addMediaItems(before.size + 1, after)
+            }
+
+            is QueueRemovalPlan.Individually -> {
+                var removed = 0
+                for (index in plan.ascendingIndices) {
+                    c.removeMediaItem(index - removed)
+                    removed++
+                }
             }
         }
     }
@@ -1711,6 +1764,114 @@ internal fun incompleteTrackIndicesToRemove(
     currentIndex: Int
 ): List<Int> = downloaded.indices.filter { index ->
     index != currentIndex && !downloaded[index]
+}
+
+/**
+ * How a set of queue positions is taken out of the player. Every mutation makes Media3 publish
+ * the whole queue again, so the plan is the one with the fewest mutations that still leaves
+ * playback exactly as it was.
+ */
+internal sealed interface QueueRemovalPlan {
+    object None : QueueRemovalPlan
+
+    /** One `removeMediaItems()` per run of adjacent positions. Order and shuffle order are kept. */
+    data class Ranges(val ranges: List<kotlin.ranges.IntRange>) : QueueRemovalPlan
+
+    /**
+     * Four mutations for any pattern: remove everything after and before the item at [current],
+     * then put the survivors ([keepBefore] / [keepAfter], original positions) back around it.
+     */
+    data class RebuildAroundCurrent(
+        val current: Int,
+        val keepBefore: List<Int>,
+        val keepAfter: List<Int>
+    ) : QueueRemovalPlan
+
+    /** One `removeMediaItem()` per position: only for a player that has no range removal. */
+    data class Individually(val ascendingIndices: List<Int>) : QueueRemovalPlan
+}
+
+/**
+ * Chooses the [QueueRemovalPlan] for [ascendingIndices] (positions to remove, ascending) in a
+ * queue of [queueSize] items.
+ *
+ * - Ranges are the default: they change nothing but the removed items.
+ * - Rebuilding around the current item is used only when it needs fewer mutations than the
+ *   ranges would ([MAX_RANGE_REMOVALS]) **and** it is known to be equivalent: the current item
+ *   must exist and survive (it is the anchor that keeps playing), and Shuffle must be off -
+ *   re-inserted items get a new, random place in the shuffle order, which would change what
+ *   plays next.
+ * - A player without range removal (Jukebox) keeps removing one by one.
+ */
+internal fun planQueueRemoval(
+    ascendingIndices: List<Int>,
+    queueSize: Int,
+    currentIndex: Int,
+    shuffleEnabled: Boolean,
+    supportsRangeMutations: Boolean
+): QueueRemovalPlan {
+    if (ascendingIndices.isEmpty()) return QueueRemovalPlan.None
+    if (!supportsRangeMutations) return QueueRemovalPlan.Individually(ascendingIndices)
+
+    val ranges = contiguousRanges(ascendingIndices)
+    if (ranges.size <= MAX_RANGE_REMOVALS || shuffleEnabled) return QueueRemovalPlan.Ranges(ranges)
+
+    val removed = ascendingIndices.toSet()
+    val currentSurvives = currentIndex in 0 until queueSize && currentIndex !in removed
+    if (!currentSurvives) return QueueRemovalPlan.Ranges(ranges)
+
+    return QueueRemovalPlan.RebuildAroundCurrent(
+        current = currentIndex,
+        keepBefore = (0 until currentIndex).filter { it !in removed },
+        keepAfter = (currentIndex + 1 until queueSize).filter { it !in removed }
+    )
+}
+
+/** Runs of adjacent positions in [ascendingIndices]: `[0, 1, 2, 5, 7, 8]` gives `0..2, 5..5, 7..8`. */
+internal fun contiguousRanges(ascendingIndices: List<Int>): List<kotlin.ranges.IntRange> {
+    val ranges = mutableListOf<kotlin.ranges.IntRange>()
+    var start = -1
+    var previous = -1
+    for (index in ascendingIndices) {
+        if (start == -1) {
+            start = index
+        } else if (index != previous + 1) {
+            ranges.add(start..previous)
+            start = index
+        }
+        previous = index
+    }
+    if (start != -1) ranges.add(start..previous)
+    return ranges
+}
+
+/**
+ * The index a queue-replacing request can hand to the player together with its items
+ * (`setMediaItems(items, index, position)`), or null when the queue has to be loaded first and
+ * started afterwards.
+ *
+ * Replacing atomically is possible when the request itself says where playback starts: a given
+ * [startIndex], or a plain Play (which starts at the top). It is not when
+ * - the request appends ([insertionMode] is not CLEAR);
+ * - it is a whole-queue Shuffle with no start index: the first track is only known once
+ *   PlaybackService has built the shuffle order over the loaded queue, and nothing may sound
+ *   before that;
+ * - it only loads the queue ([autoPlay] false, no start index): nothing may start at all;
+ * - the Jukebox backend is active: its `setMediaItems()` issues a remote skip, which starts
+ *   playback on the server.
+ */
+@Suppress("LongParameterList")
+internal fun atomicQueueStartIndex(
+    insertionMode: MediaPlayerManager.InsertionMode,
+    startIndex: Int?,
+    autoPlay: Boolean,
+    shuffle: Boolean,
+    jukebox: Boolean,
+    queueSize: Int
+): Int? {
+    if (insertionMode != MediaPlayerManager.InsertionMode.CLEAR || jukebox) return null
+    val start = startIndex ?: if (autoPlay && !shuffle) 0 else return null
+    return start.takeIf { it in 0 until queueSize }
 }
 
 /**

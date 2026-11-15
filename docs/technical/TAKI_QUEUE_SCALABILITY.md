@@ -90,3 +90,95 @@ Other results:
 - The complete queue can stay visible to legacy controllers as far as the ANR is concerned, provided mutations are
   batched. The remaining cost is steady state: every timeline change republishes everything, which is cheap to
   roughly 1,000 tracks (interpolated) and a visible stall per track change beyond that.
+
+## 7. Batched mutations (2026-11-15)
+
+Queue changes are now made in as few player mutations as possible. `MAX_QUEUE_SIZE` is unchanged.
+
+| Operation | Before | Now |
+|---|---|---|
+| Replace the queue when the start is known (Play, a tapped track) | `clearMediaItems()` + chunked `addMediaItems()` + seek | one `setMediaItems(items, startIndex, position)` |
+| Append, play next | chunked `addMediaItems()` | one `addMediaItems()` |
+| Leaving a server (`removeIncompleteTracksFromPlaylist`) | one `removeMediaItem()` per track | `removeMediaItems()` per run of adjacent tracks |
+| Android Auto shuffle button | chunked `addMediaItems()` | one `addMediaItems()` |
+
+The decisions are pure functions in `MediaPlayerManager.kt` (`atomicQueueStartIndex`, `planQueueRemoval`,
+`contiguousRanges`), covered by `QueueBatchedMutationTest`.
+
+Where batching is deliberately not applied:
+
+- **Whole-queue Shuffle, and requests that only load the queue**, keep clear-then-add (two mutations). The first
+  shuffled track is only known once the queue is loaded, and nothing may sound before that.
+- **Jukebox** keeps its previous paths: its `setMediaItems()` issues a remote skip, which starts playback on the
+  server, and it has no range removal.
+- **A scattered keep-set** is rebuilt around the playing item (four mutations) only when that is fewer mutations than
+  the ranges would be, the playing item survives, and Shuffle is off. With Shuffle on, re-inserted tracks would get a
+  new place in the shuffle order, so ranges are used.
+
+Behavior that changed: replacing a queue no longer passes through an empty queue (and no longer writes an empty
+saved state in between), and a tapped track is positioned together with the queue instead of by a later seek.
+
+Checked inside Taki on the Pixel 7, with real albums:
+
+| Scenario | Result |
+|---|---|
+| Play an album (13 tracks) | Playing 445 ms after the tap, no intermediate empty queue |
+| Tap a track in another album while playing | Starts on that track directly, no extra seek |
+| Tap the only track of a single-track album while playing | Replaces the queue and plays |
+| Shuffle an album, three times | Random first track each time |
+| Online to Offline with a 30-track queue playing | 2 range removals; before the change, 29 timeline changes over 426 ms. The playing track kept playing in both |
+| Cold-start restore of a 30-track queue | Index and position restored |
+
+At the current limit the construction path was already a single add (the chunk size was 200, the limit 100); the gain
+today is in removal and in the missing clear step. The large differences in section 4 only apply once the limit moves.
+
+## 8. Track conversion cost
+
+Converting tracks to media items (`Track.toMediaItem()`) happens before the queue reaches the player, off the main
+thread. Profiled on the Pixel 7 with a throwaway build (no profiling code was committed):
+
+| Tracks | Cold start (real restore) | Warm |
+|---:|---:|---:|
+| 30 | 243 to 267 ms | 41 to 57 ms |
+| 100 | not measured | 129 to 157 ms |
+| 300 | not measured | 374 to 429 ms |
+| 1,000 | not measured | 1,329 to 1,472 ms |
+
+It is linear, about 1.4 ms per track when warm. About 62% of that is `Settings.maxBitRate`, evaluated once per track
+(several `ConnectivityManager` calls and a preference read, with the same result for the whole batch); about 13% is
+formatting the `created` date; the rest is the item itself, the artwork URI, the file path and the cache. It delays
+the start of playback but cannot cause an ANR. It is negligible at 100 tracks and would be seconds beyond 1,000.
+
+## 9. Follow-up items
+
+Not verified on a device:
+
+1. **Scattered removal inside Taki.** The four-mutation rebuild was not exercised in the app: the test queue had no
+   downloaded tracks, so every removal was two ranges. It is covered by `QueueBatchedMutationTest` (fake player) and
+   by the benchmark on a real ExoPlayer, where the playing item stayed current and ready. To verify: download every
+   other track of an album, play it with Shuffle off, switch to Offline.
+2. **Android Auto.** No head unit was connected. The Android Auto shuffle button now re-adds the reshuffled queue in
+   one call; the existing Android Auto unit tests pass. To verify: press Shuffle in the head-unit emulator with a
+   queue of more than two tracks. Jukebox was not run on a device either; its paths are unchanged.
+
+Known risks and observations:
+
+3. **Request ordering during start-up.** A rebuild issues two `addMediaItems()` calls in a row.
+   `MediaLibrarySessionCallback.supersedePending()` cancels a playback request that is still resolving when a newer
+   one arrives. Both calls resolve immediately once the playback infrastructure is ready, so they do not collide in
+   normal use; a server switch during the first seconds after a cold start (while `requestPlayback()` is still
+   waiting for the infrastructure) could cancel the first of the two and lose the tracks before the playing one.
+   Not observed. A fix belongs in the session callback, not in the removal code.
+4. **Shuffle order is computed on an empty queue.** On a whole-queue Shuffle, `MediaPlayerManager` publishes
+   `RxBus.ShufflePlay(reshuffleAll = true)` in the same main-thread turn as the `addMediaItems()` call.
+   `PlaybackService` handles it before the items have reached its player, builds an order for zero items (logged as
+   an empty "New Shuffle order"), and the order actually used is the one ExoPlayer assigns itself when the items
+   arrive. The result is still random, so nothing is audibly wrong, but the order the app believes it set is not the
+   one in effect. This predates the batching work (the call sequence is the same as before).
+
+Before the limit can be raised:
+
+5. The conversion cost in section 8.
+6. The steady-state publication cost in section 6 (per track change), by lighter item metadata and, beyond roughly
+   1,000 tracks, by limiting what is published to legacy controllers.
+7. Persisting the queue and the play position separately: a track change currently rewrites the whole queue file.

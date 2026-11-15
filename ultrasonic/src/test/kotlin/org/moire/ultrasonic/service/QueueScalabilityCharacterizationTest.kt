@@ -45,8 +45,9 @@ import org.robolectric.Shadows.shadowOf
  *    parts that are known to be wrong for the user (see each test).
  *  - **Mutation counts**: how many timeline changes each way of removing tracks produces. Every
  *    timeline change makes Media3 re-publish the whole queue, so this count - not the queue size -
- *    is what turns a large queue into a main-thread stall. The range-based and constant-mutation
- *    strategies are defined in this file only; production code is unchanged.
+ *    is what turns a large queue into a main-thread stall. The strategies are written out here
+ *    in their plainest form, as the reference the production plan (`planQueueRemoval`, covered
+ *    by [QueueBatchedMutationTest]) is compared against.
  */
 @UnstableApi
 @RunWith(RobolectricTestRunner::class)
@@ -245,18 +246,16 @@ class QueueScalabilityCharacterizationTest {
         rebuildAroundCurrent(toRemove.toSet(), current)
         val rebuilt = timelineChanges
         assertEquals(expected, playerIds())
-        // That the playing item stays current (and keeps playing) through the four mutations is
-        // checked on a real ExoPlayer by the device harness: FakeMedia3Player does not shift its
-        // current index when items are inserted before it.
+        assertEquals("the playing item is never removed", itemId(current), player.currentMediaItem!!.mediaId)
 
         assertEquals(toRemove.size, individual)
         assertEquals("no two removed items are adjacent here", toRemove.size, ranges)
         assertEquals(4, rebuilt)
     }
 
-    // --- Candidate strategies (test-only; production still removes one by one) --------------------
+    // --- Reference strategies --------------------------------------------------------------------
 
-    /** What MediaPlayerManager.removeIncompleteTracksFromPlaylist() does today. */
+    /** One removal per track: what removeIncompleteTracksFromPlaylist() did before it was batched. */
     private fun removeIndividually(ascendingIndices: List<Int>) {
         var removed = 0
         for (index in ascendingIndices) {
