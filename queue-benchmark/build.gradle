@@ -1,0 +1,46 @@
+// Queue scalability measurement harness (queue investigation, step 1).
+//
+// Test-only module: it has no main sources and no other module depends on it, so nothing in here
+// can reach a debug or release build of the app. The instrumentation APK it produces has its own
+// package and never touches an installed Taki build or its data.
+//
+//   ./gradlew :queue-benchmark:assembleDebugAndroidTest
+//
+// See queue-benchmark/README.md for how to run it on a device and read the output.
+apply plugin: 'com.android.library'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+android {
+    namespace = 'io.github.churipakinti.taki.queuebench'
+    compileSdkVersion versions.compileSdk
+
+    defaultConfig {
+        minSdkVersion versions.minSdk
+        targetSdkVersion versions.targetSdk
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = JavaVersion.VERSION_17.toString()
+    }
+
+    sourceSets {
+        androidTest.java.srcDirs += "${projectDir}/src/androidTest/kotlin"
+    }
+}
+
+dependencies {
+    // The real Track class, so the persistence measurements serialize what the app serializes.
+    androidTestImplementation project(':core:domain')
+    androidTestImplementation libs.kotlinStdlib
+    androidTestImplementation libs.media3common
+    androidTestImplementation libs.media3exoplayer
+    androidTestImplementation libs.media3session
+    androidTestImplementation 'androidx.test:runner:1.5.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}

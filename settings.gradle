@@ -4,3 +4,6 @@ plugins {
 include ':core:domain'
 include ':core:subsonic-api'
 include ':ultrasonic'
+
+// Queue scalability measurement harness: test-only, no module depends on it.
+include ':queue-benchmark'
