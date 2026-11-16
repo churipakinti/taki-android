@@ -57,15 +57,48 @@ object MediaItemConverter {
 /**
  * Extension function to convert a Track to an MediaItem, using the cache if possible
  */
+fun Track.toMediaItem(mediaId: String = id): MediaItem = toMediaItem(mediaId) { Settings.maxBitRate }
+
+/**
+ * Converts the tracks of one list with a single evaluation of the stream bitrate.
+ *
+ * [Settings.maxBitRate] asks the system for the network state and reads a preference on every
+ * call, and it gives the same answer for every track converted in the same moment. Reading it
+ * per track was about 60% of the conversion time of a list (measured on a Pixel 7, see
+ * docs/technical/TAKI_QUEUE_SCALABILITY.md).
+ *
+ * The bitrate is read when the first track that is not already cached is converted, so it is
+ * the bitrate of the network at conversion time, exactly as for a single [toMediaItem] call; a
+ * list whose items are all cached never reads it. A batch is meant for one list, converted in
+ * one go: do not keep it.
+ */
+class MediaItemBatch internal constructor(maxBitRate: () -> Int) {
+    constructor() : this({ Settings.maxBitRate })
+
+    private val bitrate: Int by lazy(maxBitRate)
+
+    fun convert(track: Track, mediaId: String = track.id): MediaItem =
+        track.toMediaItem(mediaId) { bitrate }
+}
+
+/** Converts a list of tracks, evaluating the stream bitrate once. See [MediaItemBatch]. */
+fun List<Track>.toMediaItems(): List<MediaItem> = toMediaItems(MediaItemBatch())
+
+internal fun List<Track>.toMediaItems(batch: MediaItemBatch): List<MediaItem> =
+    map { batch.convert(it) }
+
+/**
+ * The conversion itself. [maxBitRate] is only asked when the item is not in the cache.
+ */
 @Suppress("LongMethod")
-fun Track.toMediaItem(mediaId: String = id): MediaItem {
+internal fun Track.toMediaItem(mediaId: String, maxBitRate: () -> Int): MediaItem {
     // Check Cache
     val cachedItem = MediaItemConverter.mediaItemCache[mediaId]?.get()
     if (cachedItem != null) return cachedItem
 
     // No cache hit, generate it
     val filePath = FileUtil.getSongFile(this)
-    val bitrate = Settings.maxBitRate
+    val bitrate = maxBitRate()
     val uri = "$id|$bitrate|$filePath"
 
     val artworkUri = AlbumArtContentProvider.mapArtworkToContentProviderUri(this)

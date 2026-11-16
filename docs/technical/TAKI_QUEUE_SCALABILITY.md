@@ -149,6 +149,46 @@ It is linear, about 1.4 ms per track when warm. About 62% of that is `Settings.m
 formatting the `created` date; the rest is the item itself, the artwork URI, the file path and the cache. It delays
 the start of playback but cannot cause an ANR. It is negligible at 100 tracks and would be seconds beyond 1,000.
 
+### 8.1 One bitrate evaluation per list (2026-11-15)
+
+Lists are now converted through `MediaItemBatch` / `List<Track>.toMediaItems()` (`MediaItemConverter.kt`), which reads
+`Settings.maxBitRate` once, when the first track that is not already cached is converted. Single-track
+`Track.toMediaItem()` is unchanged. The list sites are `MediaPlayerManager.addToPlaylistLocked()`,
+`PlaybackState.toMediaItemsWithStartPosition()` and the list-building code in `MediaLibrarySessionCallback`.
+
+Warm conversion on the Pixel 7, old and new build measured alternately the same day (median of 4 samples, min to
+max in brackets):
+
+| Tracks | Before | After | Change |
+|---:|---:|---:|---:|
+| 30 | 30 ms (28 to 38) | 9 ms (9 to 9) | -71% |
+| 100 | 109 ms (99 to 129) | 28 ms (26 to 29) | -75% |
+| 300 | 348 ms (311 to 379) | 81 ms (76 to 85) | -77% |
+| 1,000 | 1,145 ms (1,100 to 1,168) | 255 ms (247 to 260) | -78% |
+
+That is about 1.1 ms per track before and about 0.26 ms after. (The "before" figures are lower than in the table
+above, taken a day earlier; the comparison within one day is the reliable one.) At 1,000 tracks the bitrate read went
+from about 702 ms to about 2 ms. What remains, in order: building the item and its extras (about 137 ms per 1,000,
+of which formatting the `created` date is about 85 ms), the artwork URI (about 47 ms), the file path (about 40 ms)
+and the cache (about 25 ms). The cold-start restore of 30 tracks stays dominated by start-up contention (118 to
+276 ms in two runs, against 239 to 328 ms before).
+
+The only behavior difference: every track of one list now carries the same bitrate. Before, a network change in
+the middle of a conversion could give the first tracks one bitrate and the rest another.
+
+### 8.2 Separate concern: the bitrate is fixed when the queue is built
+
+This is not changed by 8.1 and is not a conversion-cost problem. The stream bitrate is chosen from the network at
+the moment a track is converted and is written into the item's source (`id|bitrate|path`). The player's resolver
+(`PlaybackService.resolver`) uses that stored value. A queue built on Wi-Fi therefore keeps streaming its remaining
+tracks at the Wi-Fi bitrate after the phone moves to mobile data, ignoring the mobile limit, and the reverse; cached
+items (`MediaItemConverter.mediaItemCache`, 10 minutes) and the restored queue behave the same way.
+
+Adapting to the network during an existing queue is an architectural decision of its own: where the bitrate is
+decided (conversion time or stream-open time), how a track keeps one bitrate for all its range requests so seeks stay
+valid on transcoded streams, and what the item source should carry. It needs its own design and tests and is
+deliberately left out of the queue scalability work.
+
 ## 9. Follow-up items
 
 Not verified on a device:
@@ -178,7 +218,12 @@ Known risks and observations:
 
 Before the limit can be raised:
 
-5. The conversion cost in section 8.
+5. The rest of the conversion cost in section 8.1 (date formatting first), if lists far beyond 1,000 tracks are to
+   start promptly.
 6. The steady-state publication cost in section 6 (per track change), by lighter item metadata and, beyond roughly
    1,000 tracks, by limiting what is published to legacy controllers.
 7. Persisting the queue and the play position separately: a track change currently rewrites the whole queue file.
+
+Separate from this work:
+
+8. Bitrate adaptation during an existing queue (section 8.2).

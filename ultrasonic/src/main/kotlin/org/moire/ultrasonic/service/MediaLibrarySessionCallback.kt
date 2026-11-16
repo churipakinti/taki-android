@@ -59,10 +59,12 @@ import org.moire.ultrasonic.domain.MusicDirectory
 import org.moire.ultrasonic.domain.SearchCriteria
 import org.moire.ultrasonic.domain.SearchResult
 import org.moire.ultrasonic.domain.Track
+import org.moire.ultrasonic.util.MediaItemBatch
 import org.moire.ultrasonic.util.Util
 import org.moire.ultrasonic.util.buildMediaItem
 import org.moire.ultrasonic.util.setStarred
 import org.moire.ultrasonic.util.toMediaItem
+import org.moire.ultrasonic.util.toMediaItems
 import org.moire.ultrasonic.util.toTrack
 import timber.log.Timber
 
@@ -767,7 +769,7 @@ class MediaLibrarySessionCallback :
             val selected = selectedIndexOf(mediaId, tracks)
             check(selected != NOT_FOUND) { "The selected song is not in its list" }
             ResolvedPlayback(
-                tracks.map { track -> track.toMediaItem() },
+                tracks.toMediaItems(),
                 startIndex = selected,
                 isSongSelection = isSongSelection(mediaId)
             )
@@ -849,7 +851,7 @@ class MediaLibrarySessionCallback :
             }
             check(activeServerId() == serverAtRequest) { "The server changed while searching" }
             check(!tracks.isNullOrEmpty()) { "Nothing found for the search" }
-            ResolvedPlayback(tracks.map { it.toMediaItem() }, startIndex = null)
+            ResolvedPlayback(tracks.toMediaItems(), startIndex = null)
         }
     }
 
@@ -953,8 +955,9 @@ class MediaLibrarySessionCallback :
         if (result == null || activeServerId() != server) return SearchItems(emptyList(), isError = true)
 
         val rows = ArrayList<MediaItem>()
+        val batch = MediaItemBatch()
         result.songs.forEach { song ->
-            rows.add(song.toMediaItem(listOf(MEDIA_SEARCH_SONG_ITEM, song.id).joinToString("|")))
+            rows.add(batch.convert(song, listOf(MEDIA_SEARCH_SONG_ITEM, song.id).joinToString("|")))
         }
         result.albums.forEach { album ->
             rows.add(
@@ -1240,6 +1243,7 @@ class MediaLibrarySessionCallback :
                     }
                 }
 
+                val batch = MediaItemBatch()
                 items.map { item ->
                     if (item.isDirectory) {
                         mediaItems.add(
@@ -1248,7 +1252,8 @@ class MediaLibrarySessionCallback :
                         )
                     } else if (item is Track) {
                         mediaItems.add(
-                            item.toMediaItem(
+                            batch.convert(
+                                item,
                                 listOf(
                                     MEDIA_ALBUM_SONG_ITEM,
                                     id,
@@ -1362,9 +1367,11 @@ class MediaLibrarySessionCallback :
                 // The list may contain random elements: remember what is shown (see shownLists)
                 val shown = content.getTracks()
                 shownLists.put(ShownLists.playlist(server, id), shown)
+                val batch = MediaItemBatch()
                 shown.take(DISPLAY_LIMIT).mapIndexed { position, item ->
                     mediaItems.add(
-                        item.toMediaItem(
+                        batch.convert(
+                            item,
                             // The position tells apart a song the playlist holds more than once
                             listOf(
                                 MEDIA_PLAYLIST_SONG_ITEM,
@@ -1424,9 +1431,11 @@ class MediaLibrarySessionCallback :
                 // Android Auto shows the first DISPLAY_LIMIT rows, but Play All and a tapped favorite
                 // use the complete list (the server returns all favorites in one response).
                 shownLists.put(ShownLists.starred(server), songs.songs)
+                val batch = MediaItemBatch()
                 songs.songs.take(DISPLAY_LIMIT).map { song ->
                     mediaItems.add(
-                        song.toMediaItem(
+                        batch.convert(
+                            song,
                             listOf(MEDIA_SONG_STARRED_ITEM, song.id).joinToString("|")
                         )
                     )
@@ -1463,9 +1472,11 @@ class MediaLibrarySessionCallback :
                 // TODO: Paging is not implemented for songs, is it necessary at all?
                 val items = songs.getTracks()
                 shownLists.put(ShownLists.random(server), items)
+                val batch = MediaItemBatch()
                 items.map { song ->
                     mediaItems.add(
-                        song.toMediaItem(
+                        batch.convert(
+                            song,
                             listOf(MEDIA_SONG_RANDOM_ITEM, song.id).joinToString("|")
                         )
                     )

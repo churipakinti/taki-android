@@ -54,7 +54,7 @@ import org.moire.ultrasonic.util.getTrackId
 import org.moire.ultrasonic.util.launchWithToast
 import org.moire.ultrasonic.util.setRating
 import org.moire.ultrasonic.util.setStarred
-import org.moire.ultrasonic.util.toMediaItem
+import org.moire.ultrasonic.util.toMediaItems
 import org.moire.ultrasonic.util.toTrack
 import timber.log.Timber
 
@@ -1081,7 +1081,7 @@ class MediaPlayerManager(
         // Building MediaItems is pure CPU work with no Media3 call involved, so it's
         // safe to do off the main thread even for a list of thousands of tracks.
         val mediaItems: List<MediaItem> = withContext(Dispatchers.Default) {
-            songs.map { it.toMediaItem() }
+            songs.toMediaItems()
         }
 
         Timber.w("Adding ${mediaItems.size} media items")
