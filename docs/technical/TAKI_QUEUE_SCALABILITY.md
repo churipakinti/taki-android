@@ -220,6 +220,7 @@ Before the limit can be raised:
 
 5. The rest of the conversion cost in section 8.1 (date formatting first), if lists far beyond 1,000 tracks are to
    start promptly.
+   The converter caches that made every conversion miss above 250 tracks are fixed (section 10).
 6. The steady-state publication cost in section 6 (per track change), by lighter item metadata and, beyond roughly
    1,000 tracks, by limiting what is published to legacy controllers.
 7. Persisting the queue and the play position separately: a track change currently rewrites the whole queue file.
@@ -227,3 +228,118 @@ Before the limit can be raised:
 Separate from this work:
 
 8. Bitrate adaptation during an existing queue (section 8.2).
+
+## 10. In-app baseline and the converter cache (2026-11-21)
+
+Sections 4 to 8 were measured on a synthetic harness. Stage 0 measured the real app on the Pixel 7 with a
+temporary debug build (never committed): synthetic tracks with real metadata, local silent audio, scrobbling off,
+the queue limit lifted only in that build. It timed every Media3 listener callback, `publishCurrentPlaylist`, the
+`MediaItem`-to-`Track` conversion, the converter caches, state saving and every main-thread message of 5 ms or more.
+
+### 10.1 What dominates a transition
+
+- Every full-queue operation converts each queued item back with `toTrack()`: publishing the queue, saving the
+  playback state (which runs inline inside the Rx `onNext`, because `throttleLatest` passes the first item at once),
+  and the Up Next list. That is 4 to 6 full passes per transition.
+- The converter caches (`MediaItemConverter.mediaItemCache` and `trackCache`) held 250 entries each. A sequential
+  pass over a queue larger than an LRU cache misses on every item, so above 250 tracks nearly every conversion missed.
+- Media3's own legacy queue publication is small next to that: hiding the queue from the notification controller
+  made no measurable difference up to 500 tracks and about 7 ms at 1,000 tracks.
+- Garbage collection is not the cause (no blocking collections per transition). The allocation rate is: 35 MB per
+  transition at 1,000 tracks.
+
+### 10.2 Baseline: cache of 250 entries (production, before this change)
+
+Median per transition (Next and jump pooled, two independent runs, 32 operations per row, the queue loaded
+in the middle). Time to sound is from the command to `isPlaying`.
+
+| Tracks | Cache hits | Conversion | Command to transition | Time to sound | Longest main-thread message | Allocated |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | 100% | 7.5 ms | 12 ms | 136 ms | 27 ms | 3.9 MB |
+| 251 | about 75% | 58 ms | 29 ms | 142 ms | 38 ms | 5.6 MB |
+| 500 | below 1% | 262 ms | 94 ms | 263 ms | 101 ms | 18.4 MB |
+| 1,000 | below 1% | 402 ms | 126 ms | 414 ms | 136 ms | 34.7 MB |
+
+There is a discontinuity at 251 tracks: conversion goes from 7.5 ms to 58 ms with one more track. With 1,000 tracks
+there were 2 main-thread messages of 100 ms or more and 5 of 50 ms or more per transition.
+
+### 10.3 The experiment and the decision
+
+The same runs with the cache capacity raised to 2,000 in the temporary build: conversion fell to 9 ms at 1,000
+tracks, the command-to-transition latency to 13 ms, the longest message from 136 ms to 49 ms, and allocation to
+8 MB per transition. The Java heap after building the queue was not larger (24.0 MB against 24.5 MB at 1,000
+tracks).
+
+The capacity is therefore a **fixed 2,000 entries** (`MediaItemConverter.CACHE_SIZE`), twice the largest queue
+validated (1,000), because browse and search lists share the same caches. It is not derived from the queue size:
+the capacity only bounds memory (values are held through `SoftReference`s that the collector may reclaim), entries
+exist only for items actually converted, and resizing on every queue change would add state and churn for no gain.
+`QueueLimitCacheGuardTest` fails if `MAX_QUEUE_SIZE` is raised above 1,000 or above half the cache capacity, so the
+two are reviewed together.
+
+Removing the redundant full-queue conversions (a later change) will not make the cache unnecessary: the Up Next
+screen and the browse and search lists still convert through it.
+
+### 10.4 What changed in `LRUCache`
+
+The scan for the oldest entry (O(capacity) per eviction, ordered by millisecond timestamps) was replaced by an
+access-ordered `LinkedHashMap` (O(1), strictly least-recently-used). Semantics kept: values held through
+`SoftReference`s, a reclaimed value reads as a miss and still occupies its slot and counts as a use, entries
+expire through `TimeLimitedCache` (10 minutes), every operation is synchronized. Differences:
+
+- Replacing the value of an existing key no longer evicts an unrelated entry when the cache is full (it did).
+- Entries used within the same millisecond are ordered by the real order of the calls (it was arbitrary).
+- `clear()` is now synchronized with the other operations (it was not).
+- A capacity that is not positive is rejected.
+
+### 10.5 Validation of the change on the device
+
+Production builds with the temporary instrumentation, the 250-entry build and the 2,000-entry build alternated on
+the same phone, two full runs each (250, 251, 500 and 1,000 tracks, Next, previous, jumps, natural transitions).
+Median per transition (Next and jump pooled):
+
+| Tracks | Conversion | Command to transition | Time to sound | Longest message | Messages of 50 ms or more | Allocated |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | 7.5 to 5.5 ms | 12.0 to 11.2 ms | 136 to 137 ms | 27 to 27 ms | 0 to 0 | 3.9 to 3.9 MB |
+| 251 | 58 to 3.3 ms | 28.8 to 8.8 ms | 142 to 134 ms | 38 to 22 ms | 0 to 0 | 5.6 to 3.7 MB |
+| 500 | 262 to 5.5 ms | 94 to 9.6 ms | 263 to 138 ms | 101 to 29 ms | 3 to 0 | 18.4 to 5.2 MB |
+| 1,000 | 402 to 9.2 ms | 126 to 12.7 ms | 414 to 183 ms | 136 to 49 ms | 5 to 0 | 34.7 to 7.9 MB |
+
+Run to run the medians moved by about 5% (for example the 1,000-track command latency: 14.9 and 15.4 ms in the two
+runs of the new build). Starting a new queue at 1,000 tracks went from 1,150 ms to 770 ms. Steady playback with no
+operation is unchanged (2 to 3 queue writes per 12 s). The residual 49 ms message at 1,000 tracks is mostly Media3's
+queue publication to legacy controllers (28 ms with the queue hidden).
+
+**Browsing or searching while a queue is loaded.** Other lists are converted through the same caches. After a queue
+is built, N other items are converted and four Next operations follow:
+
+Conversion time of the Next operations that follow the browse:
+
+| Queue | Other items converted | 250 entries (before) | 2,000 entries (after) |
+|---:|---:|---|---|
+| 100 | 200 | first Next 62 ms (19% of conversions miss), then 4 ms | no effect |
+| 100 | 1,000 | first Next 35 ms, then 4 ms | no effect |
+| 100 | 2,500 | first Next 35 ms, then 4 ms | first Next 52 ms (the queue no longer fits next to them), then 2 ms |
+| 500 | up to 1,000 | every Next about 270 ms (the queue does not fit) | no effect (4 to 6 ms) |
+| 500 | 2,500 | every Next about 270 ms | first Next 65 ms, then 8 ms |
+
+So with the new capacity a queue is only pushed out after about 2,000 other entries have been converted, and then
+the cost is a single re-conversion, not a permanent miss.
+
+**Prolonged playback.** A 1,000-track queue played for 14 minutes with a Next every 2 seconds and a 100-item browse
+every 15 transitions (about 420 transitions and 2,800 browse items). Both caches filled to exactly 2,000 entries and
+stayed there. The hit rate stayed at 100% (98.8% in the window where the first entries reached their 10-minute
+expiry). The Java heap after a collection settled at 23 to 24 MB and did not keep growing. Native memory and the
+process footprint were flat at about 51 MB and 300 MB, apart from one isolated window per run in which native memory
+reached about 70 MB and returned to normal. The first soak showed a 5.5 MB rise that came from the measurement instrument's own
+event log; it disappeared once the log was trimmed. Allocation stayed at about 4 MB per second throughout.
+
+### 10.6 Still open after this change
+
+- Each transition still converts the queue several times when the cache is warm (about 9 ms in total at 1,000
+  tracks); only a later change removes those passes.
+- At 1,000 tracks the longest message is 49 ms against the 50 ms budget; Media3's legacy queue publication is the
+  main remaining part.
+- The cache expiry is still 10 minutes: a queue untouched for that long is converted once more on its next full
+  pass.
+- Removing tracks that are not downloaded still checks files on the main thread (section 9).

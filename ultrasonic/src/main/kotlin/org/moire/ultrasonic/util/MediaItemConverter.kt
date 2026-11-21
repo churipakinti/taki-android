@@ -29,7 +29,17 @@ private const val DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE =
     "android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT"
 
 object MediaItemConverter {
-    private const val CACHE_SIZE = 250
+    /**
+     * Entries kept by each of the two caches below. Every full-queue operation (publishing the
+     * queue, saving the playback state, the Up Next list) converts every queued item back with
+     * `toTrack()`, so a queue larger than this misses on every item of every pass: on a Pixel 7
+     * the cost per transition went from 3 ms at 250 tracks to 31 ms at 251 and 395 ms at 1,000.
+     * With 2,000 entries it stays at 9 ms at 1,000 tracks (docs/technical/TAKI_QUEUE_SCALABILITY.md).
+     *
+     * Twice the largest queue validated (1,000), because browse and search lists share these caches.
+     * `QueueLimitCacheGuardTest` fails if MAX_QUEUE_SIZE is raised without revisiting this.
+     */
+    internal const val CACHE_SIZE = 2_000
     private const val CACHE_EXPIRY_MINUTES = 10L
 
     val mediaItemCache: LRUCache<String, TimeLimitedCache<MediaItem>> = LRUCache(CACHE_SIZE)
