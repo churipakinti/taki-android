@@ -343,3 +343,41 @@ event log; it disappeared once the log was trimmed. Allocation stayed at about 4
 - The cache expiry is still 10 minutes: a queue untouched for that long is converted once more on its next full
   pass.
 - Removing tracks that are not downloaded still checks files on the main thread (section 9).
+
+## 11. Change 2a: skip redundant publications on source updates (2026-11-21)
+
+### 11.1 Rule
+
+`MediaPlayerManager.onTimelineChanged` used to rebuild the logical playlist (convert every queued item and publish it
+on `RxBus.playlistPublisher`) on every timeline event. Media3 reports `TIMELINE_CHANGE_REASON_SOURCE_UPDATE` when only
+what the player knows about existing items changes (a duration becomes known, seekability); on the Pixel 7, 262 of 262
+source updates left the items identical. The publication is now skipped by `isRedundantSourceUpdate` only when **both**
+hold: the reason is `SOURCE_UPDATE`, and the timeline has exactly the last published queue (same count, same media ids,
+same order). The reason alone or the size alone is not trusted. Playlist changes (add, remove, move, replace, clear,
+bulk add, restoration, controller replacement with a different queue) publish as before. `deferredPlay` still runs
+before the check. Persistence, MediaSession, queue format and `MAX_QUEUE_SIZE` (100) are unchanged.
+
+### 11.2 Measured (Pixel 7, same instrumented build with a runtime switch, before/after interleaved, 2 runs each)
+
+| Tracks | Conversions per transition | `onTimelineChanged` | State saves per transition | Command to transition | Time to sound | Longest message |
+|---:|---|---|---|---|---|---|
+| 250 | 1,015 to 515 | | | unchanged | unchanged | unchanged |
+| 500 | 2,016 to 1,015 | 2.7 to 0.7 ms | | unchanged | unchanged | unchanged |
+| 1,000 | 4,016 to 2,015 | 4.5 to 0.9 ms | 3 to 2 (13.8 to 9.9 ms) | 15-17 ms, unchanged | 183-186 ms, unchanged | about 50 ms, unchanged |
+
+Conversion time at 1,000 tracks: 7.6 to 4.7 ms; allocation 7.87 to 7.41 MB per transition. 162 of 162 source updates were
+skipped, 12 playlist changes published; the check costs about 0.34 ms per event. With Up Next open (500 and 1,000)
+conversions at 1,000 fell 6,016 to 3,015 and latency stayed within noise (Up Next itself adds about 20 ms messages,
+before and after). The benefit is real but small: half the conversions and about 3 ms per transition at 1,000.
+
+### 11.3 Behavior differences
+
+- Fewer playlist publications and fewer state-save requests on source updates; nothing else about saving changed.
+- The published list is not refreshed on a source update, so its heart/rating state can be stale; only ids are consumed
+  from it (cache cleaner, Up Next triggers). Heart/rating still reach the saved queue and controllers.
+- The Up Next ticker no longer bumps on source updates; it is recomputed on index and track-id changes.
+
+### 11.4 Still open
+
+The remaining passes are `serializeCurrentSession` conversions (versioned snapshot, not implemented). Jukebox timelines
+always report `PLAYLIST_CHANGED` and are unaffected. File checks on the main thread (section 9) are unchanged.

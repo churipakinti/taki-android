@@ -39,6 +39,7 @@ internal class FakeMedia3Player(
     private var repeat = Player.REPEAT_MODE_OFF
     private var prepared = false
     private var playWhenReady = false
+    private var durationUs = FAKE_DURATION_US
 
     private val allCommands = Player.Commands.Builder().addAllCommands().build()
 
@@ -67,7 +68,7 @@ internal class FakeMedia3Player(
             .setMediaItem(item)
             .setIsSeekable(true)
             .setIsDynamic(false)
-            .setDurationUs(FAKE_DURATION_US)
+            .setDurationUs(durationUs)
             .build()
 
     private fun uidOf(item: MediaItem): Any = item.mediaId.ifEmpty { System.identityHashCode(item) }
@@ -119,6 +120,16 @@ internal class FakeMedia3Player(
         return Futures.immediateVoidFuture()
     }
 
+    override fun handleMoveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int): ListenableFuture<*> {
+        val current = items.getOrNull(currentIndex)
+        val moved = items.subList(fromIndex, toIndex).toList()
+        items.subList(fromIndex, toIndex).clear()
+        items.addAll(newIndex, moved)
+        // The same item stays current, wherever it ended up.
+        if (current != null) currentIndex = items.indexOf(current).coerceAtLeast(0)
+        return Futures.immediateVoidFuture()
+    }
+
     override fun handleSeek(
         mediaItemIndex: Int,
         positionMs: Long,
@@ -157,6 +168,16 @@ internal class FakeMedia3Player(
     }
 
     override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
+
+    /**
+     * Changes what the player knows about the existing items (their duration), like a real player does
+     * when the next source has been prepared. Listeners get a timeline change with reason
+     * SOURCE_UPDATE, not PLAYLIST_CHANGED. Must be called on [applicationLooper]'s thread.
+     */
+    fun updateDurations(newDurationUs: Long) {
+        durationUs = newDurationUs
+        invalidateState()
+    }
 
     private companion object {
         // Any positive, finite duration - the tests never assert on it, they only need the

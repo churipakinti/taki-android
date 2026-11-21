@@ -307,6 +307,10 @@ class MediaPlayerManager(
             // prevents a hard ANR. Skip here; withTimelinePublishSuppressed publishes
             // once with the final timeline instead.
             if (isBulkAddInProgress) return
+            // A source update only refreshes what the player learned about the items it already has
+            // (a duration, seekability): the queue is the same, so converting every item again and
+            // publishing the identical list would be wasted work. Anything else is published.
+            if (isRedundantSourceUpdate(timeline, reason, lastPublishedPlaylist)) return
             publishCurrentPlaylist(timeline)
         }
 
@@ -500,8 +504,13 @@ class MediaPlayerManager(
     // the same underlying Player and listener.
     private var isBulkAddInProgress = false
 
+    // The list last handed to RxBus.playlistPublisher (which keeps it as its replay value anyway). Only
+    // used to recognize a timeline update that leaves the published queue as it is; never read as data.
+    private var lastPublishedPlaylist: List<Track>? = null
+
     private fun publishCurrentPlaylist(timeline: Timeline?) {
         val playlist = Util.getPlayListFromTimeline(timeline, false).map(MediaItem::toTrack)
+        lastPublishedPlaylist = playlist
         RxBus.playlistPublisher.onNext(playlist)
     }
 
@@ -1764,6 +1773,32 @@ internal fun incompleteTrackIndicesToRemove(
     currentIndex: Int
 ): List<Int> = downloaded.indices.filter { index ->
     index != currentIndex && !downloaded[index]
+}
+
+/**
+ * Whether a timeline update leaves the queue that was last published as it is, so that publishing it
+ * again (which converts every item) can be skipped.
+ *
+ * Media3 reports a timeline change as [Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED] when items are
+ * added, removed, moved or replaced, and as [Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE] when only
+ * what the player knows about the existing items changed (e.g. a duration becomes known when the next
+ * track is prepared). On a Pixel 7, 262 of 262 source updates in normal playback left the items
+ * identical (docs/technical/TAKI_QUEUE_SCALABILITY.md).
+ *
+ * The reason alone is not trusted. The update is only redundant when it is a source update **and**
+ * the timeline holds exactly the published queue: the same number of items with the same ids in the
+ * same order. Anything else (a playlist change, nothing published yet, a different order, a different
+ * id) is published as before. This allocates nothing but one [Timeline.Window].
+ */
+internal fun isRedundantSourceUpdate(timeline: Timeline, reason: Int, published: List<Track>?): Boolean {
+    if (reason != Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE || published == null) return false
+    val count = timeline.windowCount
+    if (count != published.size) return false
+    val window = Timeline.Window()
+    for (index in 0 until count) {
+        if (timeline.getWindow(index, window).mediaItem.mediaId != published[index].id) return false
+    }
+    return true
 }
 
 /**
