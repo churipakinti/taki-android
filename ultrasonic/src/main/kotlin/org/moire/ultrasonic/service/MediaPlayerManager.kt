@@ -1334,10 +1334,7 @@ class MediaPlayerManager(
         // (issue #2). Every other non-downloaded item still goes, so nothing new can be streamed
         // after the switch - the next track plays only if it is genuinely available offline.
         val toRemove = incompleteTrackIndicesToRemove(
-            downloaded = list.map { item ->
-                val state = DownloadService.getDownloadState(item.toTrack())
-                state == DownloadState.DONE || state == DownloadState.PINNED
-            },
+            downloaded = DownloadService.areDownloaded(list.map { it.toTrack() }),
             currentIndex = currentMediaItemIndex
         )
         val plan = planQueueRemoval(

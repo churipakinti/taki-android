@@ -381,3 +381,56 @@ before and after). The benefit is real but small: half the conversions and about
 
 The remaining passes are `serializeCurrentSession` conversions (versioned snapshot, not implemented). Jukebox timelines
 always report `PLAYLIST_CHANGED` and are unaffected. File checks on the main thread (section 9) are unchanged.
+
+## 12. Change 3: offline-switch cleanup lists directories instead of checking files (2026-11-21)
+
+### 12.1 What was measured
+
+`removeIncompleteTracksFromPlaylist` (run on the main thread when the server changes) classified every queued item
+with `DownloadService.getDownloadState`. On a Pixel 7 with the plain java.io.File storage, warm, the one main-thread
+message containing it took:
+
+| Tracks | all downloaded | none downloaded | interleaved |
+|---:|---|---|---|
+| 100 | 45 ms | 128 ms | 106 ms |
+| 500 | 106 ms | 319 ms | 232 ms |
+| 1,000 | 164 ms | 568 ms | 373 ms |
+
+About 75% of the largest figures was `File.exists()` (a missing track needs about 10 checks: every alternate extension
+for the complete and the pinned file, 42 us each); most of the rest was building each track's path several times
+(`getSongFile` runs three times per missing track). Media3's queue mutation (4 to 15 ms), the other listeners, planning
+and the inline state save together stayed under 25 ms.
+
+### 12.2 The change
+
+`DownloadService.areDownloaded(tracks)` answers what `getDownloadState` would (DONE or PINNED) for a list: the in-flight
+states are checked as before, and the files by `ExistingFileIndex`, which lists each parent directory once (84 album
+directories of 1,000 tracks list in 2 to 4 ms) and looks candidate names up in the listing. Each path is built once and
+the candidate names come from `FileUtil.downloadFileNames`, which equals `fileVariants(complete) + fileVariants(pinned)`.
+It stays synchronous, on the main thread, and only the java.io.File backend uses it: the Storage Access Framework
+backend already lists each parent once and remembers it, and is asked track by track as before.
+
+### 12.3 Where a listing is not `File.exists()`, and how that is handled
+
+A directory listing cannot say what the filesystem treats as the same name. The Pixel 7's emulated storage is
+case-insensitive and also folds Unicode: with a file stored as "straße.mp3", `File.exists("STRASSE.MP3")` is true,
+and likewise for a decomposed accent against a composed one, the Kelvin sign, the "fi" ligature, a final sigma and a
+soft hyphen. A lowercase comparison missed all of them. So a name that is not in the listing is judged missing only
+when no listed name resembles it under a deliberately coarse key (compatibility decomposition, marks and invisible
+characters removed, full case folding); a name that does resemble one is asked of the filesystem (`File.exists`), so
+the answer is the filesystem's own on any storage. A directory that does not exist holds nothing; one that exists but
+cannot be listed is answered file by file, as before. The listing is a snapshot for one cleanup: a file created or
+deleted while it runs is not seen (an individual check has the same window before its answer is used).
+
+### 12.4 Result (Pixel 7, same APK, old and new alternated, 4 reps per cell, warm, median)
+
+| Tracks | all downloaded | none downloaded | interleaved |
+|---:|---|---|---|
+| 100 | 40 to 26 ms | 108 to 32-47 ms | 92 to 42-48 ms |
+| 500 | 100 to 65-75 ms | 318 to 95-97 ms | 221 to 94-105 ms |
+| 1,000 | 141 to 99-105 ms | 572 to 118-129 ms | 383 to 129-143 ms |
+
+The phone warmed from 36 to 41 C during the alternation, which slows both builds. The target of under 50 ms at 500
+tracks is not met; the remaining cost is mostly CPU (`getSongFile` and the per-track conversion with a cold converter
+cache), not filesystem access. With a cold converter cache (a queue restored after a restart) the `MediaItem` to `Track`
+conversion alone is 70 to 130 ms at 1,000 tracks and is outside this change.

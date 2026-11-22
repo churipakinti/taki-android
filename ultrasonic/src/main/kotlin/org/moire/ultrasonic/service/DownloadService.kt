@@ -39,10 +39,12 @@ import org.moire.ultrasonic.app.UApp
 import org.moire.ultrasonic.domain.Track
 import org.moire.ultrasonic.service.DownloadState.Companion.isFinalState
 import org.moire.ultrasonic.util.CacheCleaner
+import org.moire.ultrasonic.util.ExistingFileIndex
 import org.moire.ultrasonic.util.FileUtil
 import org.moire.ultrasonic.util.FileUtil.getCompleteFile
 import org.moire.ultrasonic.util.FileUtil.getPartialFile
 import org.moire.ultrasonic.util.FileUtil.getPinnedFile
+import org.moire.ultrasonic.util.JavaFile
 import org.moire.ultrasonic.util.Settings
 import org.moire.ultrasonic.util.Storage
 import org.moire.ultrasonic.util.Util
@@ -482,8 +484,12 @@ class DownloadService :
             tracks.forEach { deleteAsync(it) }
         }
 
+        /**
+         * The state of [track] as far as this process knows without looking at the disk, or null when
+         * it is neither queued, downloading, retrying nor failed.
+         */
         @Suppress("ReturnCount")
-        fun getDownloadState(track: Track): DownloadState {
+        private fun inFlightState(track: Track): DownloadState? {
             if (activeDownloads.contains(track.id)) return DownloadState.QUEUED
             if (downloadQueue.contains(track.id)) return DownloadState.QUEUED
 
@@ -493,9 +499,61 @@ class DownloadService :
                 return DownloadState.DOWNLOADING
             }
             if (failedList[track.id] != null) return DownloadState.FAILED
+            return null
+        }
+
+        @Suppress("ReturnCount")
+        fun getDownloadState(track: Track): DownloadState {
+            inFlightState(track)?.let { return it }
             if (FileUtil.resolveExistingFile(track.getCompleteFile()) != null) return DownloadState.DONE
             if (FileUtil.resolveExistingFile(track.getPinnedFile()) != null) return DownloadState.PINNED
             return DownloadState.IDLE
+        }
+
+        /**
+         * For each of [tracks], whether it is a finished download, that is whether
+         * [getDownloadState] would answer [DownloadState.DONE] or [DownloadState.PINNED].
+         *
+         * Same answers as calling [getDownloadState] on every track, for the cost of listing each
+         * directory once instead of asking the filesystem about every candidate file (a missing track
+         * has about ten candidates, see [FileUtil.fileVariants]) and of building each track's path
+         * once. Used where a whole queue is classified on the main thread (a server switch).
+         *
+         * Only the plain java.io.File storage is listed. The Storage Access Framework backend already
+         * lists each parent directory once and remembers the result, so it is asked track by track.
+         */
+        fun areDownloaded(tracks: List<Track>): List<Boolean> {
+            if (Storage.mediaRoot.value !is JavaFile) {
+                return tracks.map { isFinishedDownload(getDownloadState(it)) }
+            }
+            val index = ExistingFileIndex()
+            return tracks.map { track ->
+                val inFlight = inFlightState(track)
+                when {
+                    inFlight != null -> isFinishedDownload(inFlight)
+                    else -> isFinishedOnDisk(track, index)
+                }
+            }
+        }
+
+        private fun isFinishedDownload(state: DownloadState) =
+            state == DownloadState.DONE || state == DownloadState.PINNED
+
+        /**
+         * The disk part of [getDownloadState]: a file with the complete name or the pinned name,
+         * under any of the extensions of [FileUtil.fileVariants].
+         */
+        private fun isFinishedOnDisk(track: Track, index: ExistingFileIndex): Boolean {
+            val pinned = track.getPinnedFile()
+            val dir = FileUtil.getParentPath(pinned)
+            val name = FileUtil.getNameFromPath(pinned)
+            // The variants of a path are those of its file name only when the name carries the
+            // extension; the names built by getSongFile always do. Anything else is asked as before.
+            if (dir == null || !name.contains('.')) {
+                return FileUtil.resolveExistingFile(track.getCompleteFile()) != null ||
+                    FileUtil.resolveExistingFile(pinned) != null
+            }
+            return index.anyExists(dir, FileUtil.downloadFileNames(name))
         }
 
         private fun processNextTracksOnService() {

@@ -450,6 +450,28 @@ object FileUtil {
             .map { withExtension(path, it) }
     }
 
+    /**
+     * The names a finished download of the file called [name] can have, in the order
+     * [DownloadService.getDownloadState] looks for them: the `.complete.` file under every extension of
+     * [fileVariants], then the pinned file under every extension.
+     *
+     * The same names as `fileVariants(getCompleteFile(name)) + fileVariants(name)` (a test compares them),
+     * built without the intermediate paths so that a queue of thousands of tracks is classified cheaply.
+     * [name] must carry an extension (contain a '.'), as the names built by [getSongFile] always do.
+     */
+    internal fun downloadFileNames(name: String): List<String> {
+        val dot = name.lastIndexOf('.')
+        val stem = name.substring(0, dot)
+        val ext = name.substring(dot + 1).lowercase(Locale.ROOT)
+        val completeStem = "$stem.complete"
+        val names = ArrayList<String>(2 * (ALTERNATE_DOWNLOAD_EXTENSIONS.size + 1))
+        names.add("$completeStem.$ext")
+        for (alternate in ALTERNATE_DOWNLOAD_EXTENSIONS) if (alternate != ext) names.add("$completeStem.$alternate")
+        names.add(name)
+        for (alternate in ALTERNATE_DOWNLOAD_EXTENSIONS) if (alternate != ext) names.add("$stem.$alternate")
+        return names
+    }
+
     /** The existing file for [path], whatever extension it was stored with, or null. */
     fun resolveExistingFile(path: String): String? =
         fileVariants(path).firstOrNull { Storage.isPathExists(it) }
