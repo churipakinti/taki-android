@@ -4,9 +4,18 @@ Notable changes to Taki are documented here.
 
 ## [Unreleased]
 
+## 0.1.0-beta.3
+
 ### Changed
 
 - **Song radio** now asks your server for songs similar to the one you start it from (the OpenSubsonic `getSimilarSongs2` call) and keeps the server's order. With Navidrome, results from a similarity plugin such as AudioMuse come through the same call, with nothing to set up in Taki. If the server has nothing similar or does not support it, radio falls back to the song's artist, related artists and genre, and may be shorter instead of being filled with random songs.
+- Large queues are handled faster: adding and removing many songs is done in a few steps instead of one by one, the player no longer republishes an unchanged queue, and converting a whole queue to playable items is quicker and stays cached.
+- Switching from Online to Offline checks which queued songs are downloaded by listing folders instead of testing each file, so the cleanup is much faster.
+
+### Fixed
+
+- The exact Shuffle order is now kept when playback is restored after Taki is closed and reopened.
+- Switching to Offline with Shuffle on no longer freezes the app on a long queue, and the remaining songs keep their play order.
 
 ## 0.1.0-beta.2
 

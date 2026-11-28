@@ -1,0 +1,7 @@
+Tercera beta pública de Taki.
+
+- La radio de canciones sigue ahora el ranking de canciones similares de tu servidor (funciona con AudioMuse en Navidrome)
+- La radio es más corta en lugar de aleatoria si no se encuentra nada similar
+- Manejo más rápido de colas largas
+- Se conserva el orden exacto del modo aleatorio al reiniciar Taki
+- Pasar a Sin conexión con el modo aleatorio activado es mucho más rápido

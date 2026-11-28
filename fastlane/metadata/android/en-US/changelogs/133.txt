@@ -1,0 +1,7 @@
+Third public beta of Taki.
+
+- Song radio now follows your server's own similar-song ranking (works with AudioMuse on Navidrome)
+- Radio is shorter instead of random when nothing similar is found
+- Faster handling of long queues
+- Your exact Shuffle order is kept after Taki restarts
+- Switching to Offline with Shuffle on is much faster
