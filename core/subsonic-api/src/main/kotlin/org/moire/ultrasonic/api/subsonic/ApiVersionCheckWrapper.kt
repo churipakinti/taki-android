@@ -36,6 +36,7 @@ import org.moire.ultrasonic.api.subsonic.response.GetLyricsResponse
 import org.moire.ultrasonic.api.subsonic.response.GetPlaylistsResponse
 import org.moire.ultrasonic.api.subsonic.response.GetPodcastsResponse
 import org.moire.ultrasonic.api.subsonic.response.GetRandomSongsResponse
+import org.moire.ultrasonic.api.subsonic.response.GetSimilarSongs2Response
 import org.moire.ultrasonic.api.subsonic.response.GetSongResponse
 import org.moire.ultrasonic.api.subsonic.response.GetSongsByGenreResponse
 import org.moire.ultrasonic.api.subsonic.response.GetStarredResponse
@@ -100,6 +101,11 @@ internal class ApiVersionCheckWrapper(
     override suspend fun getTopSongsSuspend(artist: String, count: Int?): GetTopSongsResponse {
         checkVersion(V1_13_0)
         return api.getTopSongsSuspend(artist, count)
+    }
+
+    override suspend fun getSimilarSongs2Suspend(id: String, count: Int?): GetSimilarSongs2Response {
+        checkVersion(V1_11_0)
+        return api.getSimilarSongs2Suspend(id, count)
     }
 
     override suspend fun getAlbumSuspend(id: String): GetAlbumResponse {

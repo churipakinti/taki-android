@@ -34,6 +34,32 @@ class ApiVersionCheckWrapperTest {
     }
 
     @Test
+    fun `Should not ask for similar songs from a server older than api 1_11_0`() = runTest {
+        wrapper.currentApiVersion = SubsonicAPIVersions.V1_9_0
+
+        val thrown = try {
+            wrapper.getSimilarSongs2Suspend("song-1", 50)
+            null
+        } catch (e: ApiNotSupportedException) {
+            e
+        }
+
+        thrown shouldNotBe null
+        verify(apiMock, never()).getSimilarSongs2Suspend("song-1", 50)
+    }
+
+    @Test
+    fun `Should ask for similar songs from a server at api 1_11_0 and newer`() = runTest {
+        for (version in listOf(SubsonicAPIVersions.V1_11_0, SubsonicAPIVersions.V1_16_0)) {
+            wrapper.currentApiVersion = version
+
+            wrapper.getSimilarSongs2Suspend("song-1", 50)
+
+            verify(apiMock, org.mockito.Mockito.atLeastOnce()).getSimilarSongs2Suspend("song-1", 50)
+        }
+    }
+
+    @Test
     fun `Should throw ApiNotSupportedException when call param is not supported by current api`() =
         runTest {
             wrapper.currentApiVersion = V1_2_0

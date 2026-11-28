@@ -29,6 +29,7 @@ import org.moire.ultrasonic.api.subsonic.response.GetPlaylistResponse
 import org.moire.ultrasonic.api.subsonic.response.GetPlaylistsResponse
 import org.moire.ultrasonic.api.subsonic.response.GetPodcastsResponse
 import org.moire.ultrasonic.api.subsonic.response.GetRandomSongsResponse
+import org.moire.ultrasonic.api.subsonic.response.GetSimilarSongs2Response
 import org.moire.ultrasonic.api.subsonic.response.GetSongResponse
 import org.moire.ultrasonic.api.subsonic.response.GetSongsByGenreResponse
 import org.moire.ultrasonic.api.subsonic.response.GetStarredResponse
@@ -124,6 +125,17 @@ interface SubsonicAPIDefinition {
         @Query("artist") artist: String,
         @Query("count") count: Int? = null
     ): GetTopSongsResponse
+
+    /**
+     * Songs similar to [id]. The specification names an artist id; Navidrome hands whatever id it is
+     * given to its similarity providers (which is how a server-side similarity plugin can answer for a
+     * song). Other servers may refuse a song id, so callers treat any failure as "no similar songs".
+     */
+    @GET("getSimilarSongs2.view")
+    suspend fun getSimilarSongs2Suspend(
+        @Query("id") id: String,
+        @Query("count") count: Int? = null
+    ): GetSimilarSongs2Response
 
     @GET("getAlbum.view")
     suspend fun getAlbumSuspend(@Query("id") id: String): GetAlbumResponse

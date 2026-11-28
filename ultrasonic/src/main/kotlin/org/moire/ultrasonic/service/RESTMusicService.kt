@@ -179,6 +179,12 @@ open class RESTMusicService(
     }
 
     @Throws(Exception::class)
+    override suspend fun getSimilarSongs(id: String, count: Int): List<Track> {
+        val response = API.getSimilarSongs2Suspend(id, count).throwOnFailure()
+        return response.songsList.toTrackList(activeServerId)
+    }
+
+    @Throws(Exception::class)
     override suspend fun getAlbumAsDir(
         id: String,
         name: String?,

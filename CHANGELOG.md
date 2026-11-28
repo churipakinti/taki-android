@@ -4,6 +4,10 @@ Notable changes to Taki are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Song radio** now asks your server for songs similar to the one you start it from (the OpenSubsonic `getSimilarSongs2` call) and keeps the server's order. With Navidrome, results from a similarity plugin such as AudioMuse come through the same call, with nothing to set up in Taki. If the server has nothing similar or does not support it, radio falls back to the song's artist, related artists and genre, and may be shorter instead of being filled with random songs.
+
 ## 0.1.0-beta.2
 
 ### Added

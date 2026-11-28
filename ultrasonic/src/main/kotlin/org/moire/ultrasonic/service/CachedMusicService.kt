@@ -219,6 +219,10 @@ class CachedMusicService(private val musicService: MusicService) :
     override suspend fun getTopSongs(artistName: String, count: Int): List<Track> =
         musicService.getTopSongs(artistName, count)
 
+    // Recommendations change with the server's analysis: never cached
+    override suspend fun getSimilarSongs(id: String, count: Int): List<Track> =
+        musicService.getSimilarSongs(id, count)
+
     override suspend fun getSong(id: String): Track? = musicService.getSong(id)
 
     /*

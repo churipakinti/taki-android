@@ -70,6 +70,16 @@ interface MusicService {
     @Throws(Exception::class)
     suspend fun getTopSongs(artistName: String, count: Int): List<Track> = emptyList()
 
+    /**
+     * Songs the server considers similar to the song [id], best match first, as the server ranks them
+     * (Subsonic/OpenSubsonic `getSimilarSongs2`). Whatever the server uses to answer (its own metadata
+     * agents, a similarity plugin such as AudioMuse) is the server's business. A server that is too old,
+     * refuses a song id or has nothing similar answers with an empty list or an exception: callers must
+     * treat both as "no similar songs".
+     */
+    @Throws(Exception::class)
+    suspend fun getSimilarSongs(id: String, count: Int): List<Track> = emptyList()
+
     @Throws(Exception::class)
     suspend fun getAlbumAsDir(id: String, name: String?, refresh: Boolean): MusicDirectory
 
