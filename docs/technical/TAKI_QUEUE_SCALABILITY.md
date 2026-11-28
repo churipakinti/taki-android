@@ -434,3 +434,70 @@ The phone warmed from 36 to 41 C during the alternation, which slows both builds
 tracks is not met; the remaining cost is mostly CPU (`getSongFile` and the per-track conversion with a cold converter
 cache), not filesystem access. With a cold converter cache (a queue restored after a restart) the `MediaItem` to `Track`
 conversion alone is 70 to 130 ms at 1,000 tracks and is outside this change.
+
+## 13. Explicit shuffle order: restore and offline cleanup (2026-11-28)
+
+Validating 500-track queues on a Pixel 7 (temporary debug build, both limits at 500) found two defects that exist at
+today's limit of 100 too.
+
+### 13.1 The defects
+
+1. **The shuffle order was lost on restore.** `restore()` turns Shuffle on while the timeline is empty and then appends the
+   queue; Media3's `DefaultShuffleOrder.cloneAndInsert` puts every appended item at a random place. Only 2 of 499
+   successors matched before and after a restart (1 of 99 at 100 tracks), the current track moved from play position 200 to
+   398, and Previous no longer went back to what had been playing.
+2. **Online to Offline with Shuffle on froze the main thread.** A shuffled queue could not be rebuilt (the re-inserted items
+   would be shuffled again), so the cleanup removed one range at a time, each republishing the whole queue: about 22 ms per
+   range at 500 tracks, 6.0 s (longest message 5.4 s) for an alternating downloaded/streamed queue.
+
+### 13.2 The mechanism
+
+The play order is now handed to the player as it is (`ShuffleOrderSupport.kt`):
+
+- `PlaybackState` carries an optional `shuffleOrder` (queue positions in play order) and `shuffleOrderFingerprint` (64-bit
+  FNV-1a of the queue's item ids in order). Both are additive: a state saved before them reads with both null and restores as
+  it always did (a real old-format stream is a test fixture). A reshuffle with the same queue and index is a structural
+  change, so it is written.
+- An order is applied only if it is a complete permutation of the queue and its fingerprint is that of the queue the player
+  holds, so an order recorded for another queue of the same length is refused. An order saved for a queue that was cut to
+  the size limit is dropped.
+- A restore applies the saved order once the queue has landed. The offline cleanup rebuilds a shuffled queue around the
+  current item in four mutations (the same plan as without Shuffle) and gives the survivors' relative play order back.
+- The controller's changes reach the service's player a moment after they were made (a device log showed "order of 500, queue
+  of 0" when the order was handled right after the queue was added), so `PlaybackService` holds an order until the player's
+  queue matches its fingerprint and applies it then (`PendingShuffleOrder`).
+
+### 13.3 Result (Pixel 7)
+
+| | before | after |
+|---|---|---|
+| Shuffled restore, 500 and 100 tracks, current at the start, middle and end of the order | 2/499 and 1/99 successors | identical order (499/499, 99/99) |
+| Next, Previous, Repeat All wrap and 7 distant jumps after a restore | not meaningful (new order) | 0 wrong steps |
+| Offline switch, Shuffle on, 500 tracks, alternating | 6.0 s, longest message 5.4 s | 285 ms, longest 160 ms (repeat: 268 ms, 130 ms) |
+| Blocks of 2 / 4 / 12 | 3.1 s / 1.7 s / 654 ms | 283 / 244 / 256 ms |
+| Same, Shuffle off | 240 ms, longest 120 ms | 260 ms, longest 131 ms |
+| Same, 100 tracks, Shuffle on / off | not measured | 135 ms, 54 ms / 117 ms, 46 ms |
+
+In every offline run the survivors were exactly the downloaded tracks plus the playing one, in the same relative play order,
+and playback continued without errors. Android Auto (Desktop Head Unit): Next followed the shuffle order, the Shuffle button
+kept a 500-item permutation, the longest message was 82 ms.
+
+### 13.4 Remaining limitations
+
+- **A held order is dropped after 3 s** (`PENDING_SHUFFLE_ORDER_TIMEOUT_MS`) if the queue it is for never reaches the player;
+  the player then keeps the random order it made, as it did before this change. A newer shuffle event drops it as well.
+- **Residual main-thread latency.** The offline cleanup still takes a single message of about 130 to 160 ms at 500 tracks
+  (54 ms at 100), above the 50 ms budget, and the switch needs about 0.25 to 0.3 s end to end; the rest is the queue
+  mutations, path building and the listeners. A cold start restores 500 tracks in 0.4 to 0.9 s with main-thread messages of
+  67 to 111 ms (441 ms after a force-stop), mostly application start. Closing the service writes the state synchronously:
+  63 to 66 ms at 500 tracks, accepted because that write is the durability backstop for the position.
+- **One extra playlist publication** per applied order (three instead of two for a cleanup), about 3 ms of conversion at 250
+  items.
+- **Not tested:** long real-audio sessions at 500 tracks with the screen off (the longest run was 14 minutes of Next every
+  2 s at 1,000 tracks, without an order), real network streaming at this size, Jukebox, an older app version reading a
+  state written by this one, and the end of the Android Auto queue list on a real head unit (the Desktop Head Unit cannot
+  scroll it).
+- **A 64-bit fingerprint collision** between two different queues is possible in theory; the order must also be a valid
+  permutation of the queue it is applied to.
+- **The limit stays 100.** Raising it needs both `capQueueSize` and `normalizeQueue` (they share `MAX_QUEUE_SIZE`) and, on
+  the evidence so far, the remaining items above.

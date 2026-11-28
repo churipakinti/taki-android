@@ -11,6 +11,8 @@ import android.app.PendingIntent
 import android.app.PendingIntent.FLAG_IMMUTABLE
 import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.TaskStackBuilder
@@ -19,6 +21,7 @@ import androidx.media3.common.C
 import androidx.media3.common.C.USAGE_MEDIA
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DataSource
@@ -245,6 +248,29 @@ class PlaybackService :
             }
             val len = player.currentTimeline.windowCount
 
+            // Whatever was waiting for its queue is out of date now
+            dropPendingShuffleOrder()
+
+            // A queue that is being put back (a restored session, a rebuilt queue) brings the play order it
+            // had. It is given to the player as it is, once the player holds that very queue: the
+            // controller's changes reach the player a moment after they were made, so the order may have
+            // to wait for them. Meanwhile the player keeps the order it has.
+            if (event.enabled && event.order != null) {
+                val order = explicitShuffleOrder(event, player.currentTimeline)
+                if (order != null) {
+                    applyShuffleOrder(exo, order)
+                } else {
+                    Timber.i(
+                        "Waiting for the queue the given shuffle order is for (order of %d, player holds %d)",
+                        event.order.size,
+                        len
+                    )
+                    pendingShuffleOrder.hold(event)
+                    mainHandler.postDelayed(dropPendingShuffleOrderRunnable, PENDING_SHUFFLE_ORDER_TIMEOUT_MS)
+                }
+                return@subscribe
+            }
+
             Timber.i(
                 "Resetting shuffle order, isShuffled: %s, reshuffleAll: %s",
                 event.enabled,
@@ -380,7 +406,30 @@ class PlaybackService :
             ).build()
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingShuffleOrder = PendingShuffleOrder()
+    private val dropPendingShuffleOrderRunnable = Runnable { dropPendingShuffleOrder() }
+
+    private fun dropPendingShuffleOrder() {
+        if (pendingShuffleOrder.isHolding) Timber.w("Dropping a shuffle order whose queue never arrived")
+        pendingShuffleOrder.clear()
+        mainHandler.removeCallbacks(dropPendingShuffleOrderRunnable)
+    }
+
+    private fun applyShuffleOrder(exo: ExoPlayer, order: IntArray) {
+        Timber.i("Applying the given shuffle order of %d items", order.size)
+        exo.shuffleOrder = ShuffleOrder.DefaultShuffleOrder(order, System.currentTimeMillis())
+    }
+
     private val listener: Player.Listener = object : Player.Listener {
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            // A shuffle order that was waiting for its queue: apply it as soon as the queue is in
+            val order = pendingShuffleOrder.take(timeline) ?: return
+            mainHandler.removeCallbacks(dropPendingShuffleOrderRunnable)
+            // Not from inside the callback: the player is changing its own timeline here
+            mainHandler.post { (player as? ExoPlayer)?.let { applyShuffleOrder(it, order) } }
+        }
+
         override fun onTracksChanged(tracks: Tracks) {
             updateReplayGain(tracks)
         }

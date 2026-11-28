@@ -144,7 +144,18 @@ class RxBus {
      * (Now Playing toggle, session restore), which keep the current track pinned and only
      * shuffle what comes after it. See PlaybackService's shuffle-order reset.
      */
-    data class ShufflePlay(val enabled: Boolean, val reshuffleAll: Boolean = false)
+    data class ShufflePlay(
+        val enabled: Boolean,
+        val reshuffleAll: Boolean = false,
+        /**
+         * An explicit play order (queue positions in the order they play) to give the player as it is,
+         * for a queue that is being put back (a restored session, a rebuilt queue). Applied only if it is
+         * a complete permutation recorded for the queue the player holds ([orderFingerprint]); see
+         * ShuffleOrderSupport.kt.
+         */
+        val order: IntArray? = null,
+        val orderFingerprint: Long? = null
+    )
 
     data class Folder(val id: String?)
 }

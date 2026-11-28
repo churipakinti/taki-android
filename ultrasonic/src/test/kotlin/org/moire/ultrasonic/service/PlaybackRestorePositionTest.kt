@@ -18,6 +18,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.mock
@@ -100,7 +101,7 @@ class PlaybackRestorePositionTest {
 
         val index = argumentCaptor<Int>()
         val position = argumentCaptor<Int>()
-        verify(serializer, atLeast(0)).serializeAsync(any(), index.capture(), position.capture(), any(), any())
+        verify(serializer, atLeast(0)).serializeAsync(any(), index.capture(), position.capture(), any(), any(), anyOrNull(), anyOrNull())
         val interim = index.allValues.zip(position.allValues).filter { it == 0 to 0 }
         assertEquals("no interim 0/0 checkpoint while restoring", emptyList<Pair<Int, Int>>(), interim)
     }
@@ -113,7 +114,7 @@ class PlaybackRestorePositionTest {
 
         val index = argumentCaptor<Int>()
         val position = argumentCaptor<Int>()
-        verify(serializer, atLeast(1)).serializeAsync(any(), index.capture(), position.capture(), any(), any())
+        verify(serializer, atLeast(1)).serializeAsync(any(), index.capture(), position.capture(), any(), any(), anyOrNull(), anyOrNull())
         assertEquals(2 to 91_000, index.lastValue to position.lastValue)
     }
 

@@ -851,6 +851,8 @@ class MediaPlayerManager(
                     )
                 }
 
+                applyRestoredShuffleOrder(state)
+
                 if (state.currentPlayingIndex != -1) {
                     seekTo(state.currentPlayingIndex, state.currentPlayingPosition)
                     prepare()
@@ -867,6 +869,25 @@ class MediaPlayerManager(
             // The queue is now really in the player (issue #37): playback resumption waits on it.
             onRestored?.run()
         }
+    }
+
+    /**
+     * Gives the player the play order the session was saved with. Adding the restored queue to an empty
+     * player makes Media3 place every item at a random spot in the shuffle order, which loses the order
+     * the user was listening in. The saved order is applied only when it is a complete order of exactly
+     * this queue; without one (a session saved before orders were recorded, a queue cut to the size
+     * limit, a refused order) the player keeps the order it made, as it always did.
+     */
+    private fun applyRestoredShuffleOrder(state: PlaybackState) {
+        if (!state.shufflePlay) return
+        if (!isValidShuffleOrder(state.shuffleOrder, state.songs.map { it.id }, state.shuffleOrderFingerprint)) return
+        RxBus.shufflePlayPublisher.onNext(
+            RxBus.ShufflePlay(
+                enabled = true,
+                order = state.shuffleOrder,
+                orderFingerprint = state.shuffleOrderFingerprint
+            )
+        )
     }
 
     @Synchronized
@@ -1341,7 +1362,6 @@ class MediaPlayerManager(
             ascendingIndices = toRemove,
             queueSize = list.size,
             currentIndex = currentMediaItemIndex,
-            shuffleEnabled = isShufflePlayEnabled,
             supportsRangeMutations = !isJukeboxEnabled
         )
         if (plan is QueueRemovalPlan.None) return
@@ -1349,6 +1369,29 @@ class MediaPlayerManager(
         // The listener's own timeline walk is suppressed for the whole batch and done once at the
         // end (see withTimelinePublishSuppressed).
         withTimelinePublishSuppressedSync { applyQueueRemoval(plan, list) }
+    }
+
+    /**
+     * After a rebuild with Shuffle on: the survivors keep the relative play order they had, on the
+     * rebuilt queue (the position of a survivor is its rank among the survivors).
+     */
+    private fun restoreSurvivorShuffleOrder(
+        plan: QueueRemovalPlan.RebuildAroundCurrent,
+        queue: List<MediaItem>,
+        orderBefore: IntArray
+    ) {
+        val survivors = plan.keepBefore + plan.current + plan.keepAfter
+        val kept = survivors.toHashSet()
+        val removed = (0 until queue.size).filterTo(HashSet()) { it !in kept }
+        val order = survivingShuffleOrder(orderBefore, removed, queue.size)
+        if (order.size != survivors.size) return
+        RxBus.shufflePlayPublisher.onNext(
+            RxBus.ShufflePlay(
+                enabled = true,
+                order = order,
+                orderFingerprint = queueFingerprint(survivors.map { queue[it].mediaId })
+            )
+        )
     }
 
     private fun applyQueueRemoval(plan: QueueRemovalPlan, queue: List<MediaItem>) {
@@ -1372,11 +1415,15 @@ class MediaPlayerManager(
                 )
                 val before = plan.keepBefore.map { queue[it] }
                 val after = plan.keepAfter.map { queue[it] }
+                // With Shuffle on, the items put back would each get a new random place in the play
+                // order: take the order the survivors have now, to give it back below.
+                val shuffleBefore = if (isShufflePlayEnabled) c.currentTimeline.shuffledWindowOrder() else null
                 // The current item is never touched, so its source, buffer and position survive.
                 c.removeMediaItems(plan.current + 1, queue.size)
                 c.removeMediaItems(0, plan.current)
                 if (before.isNotEmpty()) c.addMediaItems(0, before)
                 if (after.isNotEmpty()) c.addMediaItems(before.size + 1, after)
+                if (shuffleBefore != null) restoreSurvivorShuffleOrder(plan, queue, shuffleBefore)
             }
 
             is QueueRemovalPlan.Individually -> {
@@ -1401,12 +1448,15 @@ class MediaPlayerManager(
         // The saved checkpoint is being restored: don't overwrite it with the not-yet-seeked player
         if (restoringSession) return
 
+        val shuffle = currentShuffleOrder()
         playbackStateSerializer.serializeAsync(
             songs = playlist.map { it.toTrack() },
             currentPlayingIndex = currentMediaItemIndex,
             currentPlayingPosition = playerPosition,
-            isShufflePlayEnabled,
-            repeatMode
+            shufflePlay = isShufflePlayEnabled,
+            repeatMode = repeatMode,
+            shuffleOrder = shuffle?.first,
+            shuffleOrderFingerprint = shuffle?.second
         )
     }
 
@@ -1488,13 +1538,28 @@ class MediaPlayerManager(
     fun serializeCurrentSessionSync() {
         if (!playbackStateSerializer.isReady || currentMediaItemIndex == -1) return
 
+        val shuffle = currentShuffleOrder()
         playbackStateSerializer.serializeNow(
             tracks = playlist.map { it.toTrack() },
             currentPlayingIndex = currentMediaItemIndex,
             currentPlayingPosition = playerPosition,
             shufflePlay = isShufflePlayEnabled,
-            repeatMode = repeatMode
+            repeatMode = repeatMode,
+            shuffleOrder = shuffle?.first,
+            shuffleOrderFingerprint = shuffle?.second
         )
+    }
+
+    /**
+     * The play order of the queue the player holds now (queue positions in the order they play) and the
+     * fingerprint of that queue, while Shuffle is on; null otherwise. Saved with the queue so that a
+     * restored session plays in the order it was saved in.
+     */
+    private fun currentShuffleOrder(): Pair<IntArray, Long>? {
+        if (!isShufflePlayEnabled) return null
+        val timeline = controller?.currentTimeline ?: return null
+        val order = timeline.shuffledWindowOrder() ?: return null
+        return order to queueFingerprint(timeline.windowMediaIds())
     }
 
     @Synchronized
@@ -1830,23 +1895,23 @@ internal sealed interface QueueRemovalPlan {
  * - Ranges are the default: they change nothing but the removed items.
  * - Rebuilding around the current item is used only when it needs fewer mutations than the
  *   ranges would ([MAX_RANGE_REMOVALS]) **and** it is known to be equivalent: the current item
- *   must exist and survive (it is the anchor that keeps playing), and Shuffle must be off -
- *   re-inserted items get a new, random place in the shuffle order, which would change what
- *   plays next.
+ *   must exist and survive (it is the anchor that keeps playing). With Shuffle on the re-inserted
+ *   items would get a new random place in the play order, so the caller gives the survivors'
+ *   play order back afterwards (see ShuffleOrderSupport.kt); a range removal per run of removed
+ *   items, each republishing the whole queue, took 6 s for 250 runs in a 500-track queue.
  * - A player without range removal (Jukebox) keeps removing one by one.
  */
 internal fun planQueueRemoval(
     ascendingIndices: List<Int>,
     queueSize: Int,
     currentIndex: Int,
-    shuffleEnabled: Boolean,
     supportsRangeMutations: Boolean
 ): QueueRemovalPlan {
     if (ascendingIndices.isEmpty()) return QueueRemovalPlan.None
     if (!supportsRangeMutations) return QueueRemovalPlan.Individually(ascendingIndices)
 
     val ranges = contiguousRanges(ascendingIndices)
-    if (ranges.size <= MAX_RANGE_REMOVALS || shuffleEnabled) return QueueRemovalPlan.Ranges(ranges)
+    if (ranges.size <= MAX_RANGE_REMOVALS) return QueueRemovalPlan.Ranges(ranges)
 
     val removed = ascendingIndices.toSet()
     val currentSurvives = currentIndex in 0 until queueSize && currentIndex !in removed

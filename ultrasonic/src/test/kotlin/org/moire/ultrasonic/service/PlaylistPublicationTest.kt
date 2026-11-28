@@ -25,6 +25,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
@@ -424,7 +425,7 @@ class PlaylistPublicationTest {
 
     private fun savedTracks(): List<Track> {
         val songs = argumentCaptor<Iterable<Track>>()
-        verify(serializer).serializeAsync(songs.capture(), any(), any(), any(), any())
+        verify(serializer).serializeAsync(songs.capture(), any(), any(), any(), any(), anyOrNull(), anyOrNull())
         return songs.firstValue.toList()
     }
 

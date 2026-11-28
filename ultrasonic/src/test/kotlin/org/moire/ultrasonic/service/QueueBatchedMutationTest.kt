@@ -13,6 +13,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -271,10 +272,6 @@ class QueueBatchedMutationTest {
         val scattered = listOf(1, 3, 5, 7, 9)
 
         assertTrue(
-            "Shuffle: re-inserted tracks would get a new place in the shuffle order",
-            plan(scattered, size = 11, current = 4, shuffle = true) is QueueRemovalPlan.Ranges
-        )
-        assertTrue(
             "nothing is current: there is no anchor to rebuild around",
             plan(scattered, size = 11, current = -1) is QueueRemovalPlan.Ranges
         )
@@ -345,23 +342,79 @@ class QueueBatchedMutationTest {
     }
 
     @Test
-    fun `shuffle and repeat survive a removal, and a shuffled queue is never rebuilt`() {
+    fun `a shuffled queue is rebuilt in four mutations and gives its play order back`() {
         load(100, current = 51, positionMs = 12_000)
         player.shuffleModeEnabled = true
         player.repeatMode = Player.REPEAT_MODE_ALL
         idle()
         timelineChanges = 0
+        val orders = mutableListOf<RxBus.ShufflePlay>()
+        val subscription = RxBus.shufflePlayPublisher.subscribe { orders += it }
         val toRemove = incompleteTrackIndicesToRemove(List(100) { it % 2 == 0 }, 51)
 
-        val plan = plan(toRemove, size = 100, current = 51, shuffle = true)
+        val plan = plan(toRemove, size = 100, current = 51)
         apply(plan)
+        subscription.dispose()
 
-        assertTrue(plan is QueueRemovalPlan.Ranges)
+        assertTrue("alternating tracks: far more than four runs, so a rebuild", plan is QueueRemovalPlan.RebuildAroundCurrent)
+        assertEquals("four mutations, not one per run", 4, timelineChanges)
         assertTrue(player.shuffleModeEnabled)
         assertEquals(Player.REPEAT_MODE_ALL, player.repeatMode)
         assertEquals(id(51), player.currentMediaItem!!.mediaId)
         assertEquals(12_000L, player.currentPosition)
-        assertEquals((0 until 100).filter { it % 2 == 0 || it == 51 }.map(::id), playerIds())
+        val survivors = (0 until 100).filter { it % 2 == 0 || it == 51 }
+        assertEquals(survivors.map(::id), playerIds())
+
+        assertEquals("one explicit order for the rebuilt queue", 1, orders.size)
+        val event = orders.single()
+        assertTrue(event.enabled)
+        assertTrue("a complete order of the survivors", isValidShuffleOrder(event.order, survivors.map(::id), event.orderFingerprint))
+    }
+
+    @Test
+    fun `the play order of the survivors is their order before, renumbered`() {
+        // Not the player's own order here: a scrambled one, so the mapping is really exercised.
+        val before = intArrayOf(7, 2, 9, 0, 4, 1, 8, 3, 6, 5)
+        val removed = setOf(1, 3, 4, 8)
+
+        val after = survivingShuffleOrder(before, removed, queueSize = 10)
+
+        // survivors 0,2,5,6,7,9 become positions 0..5; they keep the order 7,2,9,0,6,5
+        assertArrayEquals(intArrayOf(4, 1, 5, 0, 3, 2), after)
+    }
+
+    @Test
+    fun `a queue without Shuffle is rebuilt without any order`() {
+        load(100, current = 51, positionMs = 12_000)
+        idle()
+        timelineChanges = 0
+        val orders = mutableListOf<RxBus.ShufflePlay>()
+        val subscription = RxBus.shufflePlayPublisher.subscribe { orders += it }
+        val toRemove = incompleteTrackIndicesToRemove(List(100) { it % 2 == 0 }, 51)
+
+        apply(plan(toRemove, size = 100, current = 51))
+        subscription.dispose()
+
+        assertEquals(4, timelineChanges)
+        assertEquals(emptyList<RxBus.ShufflePlay>(), orders)
+    }
+
+    @Test
+    fun `a shuffled queue with few runs is still removed by ranges and keeps its order untouched`() {
+        load(100, current = 51, positionMs = 12_000)
+        player.shuffleModeEnabled = true
+        idle()
+        timelineChanges = 0
+        val orders = mutableListOf<RxBus.ShufflePlay>()
+        val subscription = RxBus.shufflePlayPublisher.subscribe { orders += it }
+
+        val plan = plan(listOf(10, 11, 12, 70, 71), size = 100, current = 51)
+        apply(plan)
+        subscription.dispose()
+
+        assertTrue(plan is QueueRemovalPlan.Ranges)
+        assertEquals("one mutation per run", 2, timelineChanges)
+        assertEquals("nothing was re-inserted, so nothing to give back", emptyList<RxBus.ShufflePlay>(), orders)
     }
 
     @Test
@@ -391,9 +444,8 @@ class QueueBatchedMutationTest {
         toRemove: List<Int>,
         size: Int,
         current: Int,
-        shuffle: Boolean = false,
         ranges: Boolean = true
-    ) = planQueueRemoval(toRemove, size, current, shuffle, ranges)
+    ) = planQueueRemoval(toRemove, size, current, ranges)
 
     /** Runs the manager's own removal code for [plan] against the queue now in the player. */
     private fun apply(plan: QueueRemovalPlan) {

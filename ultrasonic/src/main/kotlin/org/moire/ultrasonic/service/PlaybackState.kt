@@ -13,7 +13,15 @@ data class PlaybackState(
     val currentPlayingIndex: Int = 0,
     val currentPlayingPosition: Int = 0,
     var shufflePlay: Boolean = false,
-    var repeatMode: Int = 0
+    var repeatMode: Int = 0,
+    /**
+     * The play order while Shuffle was on: queue positions in the order they play. Null when Shuffle was
+     * off, when the queue was cut to the size limit, and in states saved before the order was recorded
+     * (those still read, and restore with the player's own new order as they always did).
+     */
+    val shuffleOrder: IntArray? = null,
+    /** [queueFingerprint] of the queue [shuffleOrder] was recorded for, so it is never applied to another. */
+    val shuffleOrderFingerprint: Long? = null
 ) : Serializable {
     companion object {
         private const val serialVersionUID = -293487987L

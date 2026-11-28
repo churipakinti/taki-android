@@ -45,6 +45,11 @@ class PlaybackStateSerializer : KoinComponent {
 
     @Volatile private var lastSerializedTracks: List<Track> = emptyList()
 
+    // The play order recorded with the last saved queue, so that a position-only checkpoint (which
+    // re-saves that queue) keeps it. Always the pair of the queue above, never a newer order.
+    @Volatile private var lastSerializedShuffleOrder: IntArray? = null
+    @Volatile private var lastSerializedShuffleFingerprint: Long? = null
+
     private val writeGate = PlaybackStateWriteGate()
 
     /**
@@ -58,12 +63,21 @@ class PlaybackStateSerializer : KoinComponent {
         currentPlayingIndex: Int,
         currentPlayingPosition: Int,
         shufflePlay: Boolean,
-        repeatMode: Int
+        repeatMode: Int,
+        shuffleOrder: IntArray? = null,
+        shuffleOrderFingerprint: Long? = null
     ) {
         if (isSerializing.get() || !isSetup.get()) return
 
         val songList = songs.toList()
-        val signature = structuralSignature(songList, currentPlayingIndex, shufflePlay, repeatMode)
+        val signature = structuralSignature(
+            songList,
+            currentPlayingIndex,
+            shufflePlay,
+            repeatMode,
+            shuffleOrder,
+            shuffleOrderFingerprint
+        )
         if (!writeGate.shouldWrite(
                 signature,
                 currentPlayingPosition,
@@ -81,7 +95,9 @@ class PlaybackStateSerializer : KoinComponent {
                 currentPlayingIndex,
                 currentPlayingPosition,
                 shufflePlay,
-                repeatMode
+                repeatMode,
+                shuffleOrder,
+                shuffleOrderFingerprint
             )
         }.invokeOnCompletion {
             isSerializing.set(false)
@@ -92,16 +108,21 @@ class PlaybackStateSerializer : KoinComponent {
      * Identity of everything except the play position: two calls with the same signature differ
      * only in how far the current track has advanced.
      */
-    private fun structuralSignature(
+    internal fun structuralSignature(
         tracks: List<Track>,
         currentPlayingIndex: Int,
         shufflePlay: Boolean,
-        repeatMode: Int
+        repeatMode: Int,
+        shuffleOrder: IntArray? = null,
+        shuffleOrderFingerprint: Long? = null
     ): String {
-        val builder = StringBuilder(tracks.size * 8 + 24)
+        val builder = StringBuilder(tracks.size * 8 + 48)
         builder.append(currentPlayingIndex).append('|')
             .append(shufflePlay).append('|')
             .append(repeatMode).append('|')
+            // A new shuffle order is a structural change even when the queue and the index are the same
+            .append(shuffleOrder?.contentHashCode()).append('|')
+            .append(shuffleOrderFingerprint).append('|')
             .append(tracks.size).append('|')
         for (track in tracks) builder.append(track.id).append(',')
         return builder.toString()
@@ -120,7 +141,9 @@ class PlaybackStateSerializer : KoinComponent {
             currentPlayingIndex,
             currentPlayingPosition,
             shufflePlay,
-            repeatMode
+            repeatMode,
+            lastSerializedShuffleOrder,
+            lastSerializedShuffleFingerprint
         )
     }
 
@@ -134,6 +157,8 @@ class PlaybackStateSerializer : KoinComponent {
     fun startFresh() {
         writeGate.reset()
         lastSerializedTracks = emptyList()
+        lastSerializedShuffleOrder = null
+        lastSerializedShuffleFingerprint = null
         isSetup.set(true)
     }
 
@@ -143,17 +168,25 @@ class PlaybackStateSerializer : KoinComponent {
         currentPlayingIndex: Int,
         currentPlayingPosition: Int,
         shufflePlay: Boolean,
-        repeatMode: Int
+        repeatMode: Int,
+        shuffleOrder: IntArray? = null,
+        shuffleOrderFingerprint: Long? = null
     ) {
         val normalizedQueue = normalizeQueue(tracks.toList(), currentPlayingIndex)
         val trackSnapshot = normalizedQueue.tracks
+        // An order is positions in the whole queue: it means nothing for a queue cut to the size limit
+        val keepOrder = shufflePlay && shuffleOrder != null && trackSnapshot.size == shuffleOrder.size
         lastSerializedTracks = trackSnapshot
+        lastSerializedShuffleOrder = if (keepOrder) shuffleOrder else null
+        lastSerializedShuffleFingerprint = if (keepOrder) shuffleOrderFingerprint else null
         val state = PlaybackState(
             trackSnapshot,
             normalizedQueue.currentIndex,
             currentPlayingPosition,
             shufflePlay,
-            repeatMode
+            repeatMode,
+            lastSerializedShuffleOrder,
+            lastSerializedShuffleFingerprint
         )
 
         Timber.i(
@@ -194,11 +227,17 @@ class PlaybackStateSerializer : KoinComponent {
         ) ?: return null
 
         val normalizedQueue = normalizeQueue(state.songs, state.currentPlayingIndex)
+        // A queue cut to the size limit no longer matches an order recorded for the whole queue
+        val keepOrder = normalizedQueue.tracks.size == state.songs.size
         val restoredState = state.copy(
             songs = normalizedQueue.tracks,
-            currentPlayingIndex = normalizedQueue.currentIndex
+            currentPlayingIndex = normalizedQueue.currentIndex,
+            shuffleOrder = if (keepOrder) state.shuffleOrder else null,
+            shuffleOrderFingerprint = if (keepOrder) state.shuffleOrderFingerprint else null
         )
         lastSerializedTracks = restoredState.songs
+        lastSerializedShuffleOrder = restoredState.shuffleOrder
+        lastSerializedShuffleFingerprint = restoredState.shuffleOrderFingerprint
         Timber.i(
             "Deserialized currentPlayingIndex: %d, currentPlayingPosition: %d, shuffle: %b, repeat: %d",
             restoredState.currentPlayingIndex,
