@@ -6,11 +6,11 @@
 
 **Your music, without distractions.**
 
-Taki is a focused Android music player for [Navidrome](https://www.navidrome.org/) and other OpenSubsonic/Subsonic-compatible servers. Its goal is deliberately simple: open your library, find music, press play, and keep a few things available offline.
+Taki is a focused Android music player for [Navidrome](https://www.navidrome.org/) and other OpenSubsonic/Subsonic-compatible servers. It aims to make listening to your own music feel familiar and straightforward: browse your library, press play, discover related tracks, and take music offline when you need it.
 
 Taki is intentionally **music-only**. It leaves out chat, social feeds, server-side share links, podcasts, and day-to-day server administration so the player can stay centered on focused listening.
 
-> **Beta:** Taki is currently in public beta. Official builds are available through this repository's [GitHub Releases](https://github.com/churipakinti/taki-android/releases).
+> **Public beta:** [Download Taki v0.1.0-beta.3](https://github.com/churipakinti/taki-android/releases/tag/v0.1.0-beta.3) or browse [all releases](https://github.com/churipakinti/taki-android/releases).
 
 ## Screenshots
 
@@ -24,12 +24,12 @@ Taki is intentionally **music-only**. It leaves out chat, social feeds, server-s
 
 ## What it does
 
-- Stream albums, artists, playlists, songs, genres, and liked music
-- Download music for offline playback
-- Search across your library and connect multiple compatible servers
-- Integrate with Android media controls and Android Auto
-- Share what you are listening to as an image card (generated on your phone; nothing is uploaded)
-- Keep everyday listening separate from server administration
+- **Listen your way:** browse and stream albums, artists, playlists, songs, genres, and liked music in a familiar, music-first interface.
+- **Take music offline:** download tracks for listening without a connection.
+- **Rediscover your library:** start Song Radio from a track to hear related music recommended by your server. With an AudioMuse-enabled Navidrome server, Taki can use those recommendations automatically—no AudioMuse setup in the app is needed.
+- **Find and control music easily:** search your library, connect to multiple compatible servers, and use Android media controls and Android Auto.
+- **Share a track:** create a listening card on your phone without uploading the image.
+- **Stay focused on listening:** leave everyday server administration to your music server.
 
 During normal online playback, Taki reports Now Playing and qualifying completed plays to the connected server using the Subsonic/OpenSubsonic scrobble API. Server-side forwarding to services such as Last.fm, when configured, is controlled by the server. See [Default behavior](docs/DEFAULT_BEHAVIOR.md) for Taki's other automatic behaviors and defaults.
 
@@ -51,7 +51,9 @@ Taki is a player, not a music store: it needs a server that already holds your m
 
 ## Install / Download
 
-Official beta builds are available from [GitHub Releases](https://github.com/churipakinti/taki-android/releases). Download the APK from the most recent Taki prerelease, or build from source using the instructions below.
+**Current beta:** [Taki v0.1.0-beta.3](https://github.com/churipakinti/taki-android/releases/tag/v0.1.0-beta.3) · [Download APK](https://github.com/churipakinti/taki-android/releases/download/v0.1.0-beta.3/taki-0.1.0-beta.3.apk) · [SHA-256 checksums](https://github.com/churipakinti/taki-android/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
+
+Taki is distributed as a GitHub prerelease APK. You can also [browse previous releases](https://github.com/churipakinti/taki-android/releases) or build from source using the instructions below.
 
 ## Build from source
 
